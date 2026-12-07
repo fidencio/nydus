@@ -69,7 +69,7 @@ func NewResolver(addr string, snapshotter snapshot.Snapshotter) Resolver {
 //	    GetImage(namespace, name) ─▶ RootFS (diffIDs) ─▶ identity.ChainIDs
 //
 //	[3] locate unpacked bootstrap snapshot in local metastore
-//	    snapshotter.NydusImage(chainIDs) ─▶ *fs.Image (ChainID, SnapshotFSDir)
+//	    snapshotter.FindNydusImage(chainIDs) ─▶ *fs.Image (ChainID, SnapshotFSDir)
 func (r *resolver) Resolve(ctx context.Context, namespace, ref string) (*fs.Image, error) {
 	named, err := registry.ParseReference(ref)
 	if err != nil {
@@ -101,7 +101,7 @@ func (r *resolver) Resolve(ctx context.Context, namespace, ref string) (*fs.Imag
 		chainIDs = append(chainIDs, digest.String())
 	}
 
-	nydusImage, err := r.snapshotter.NydusImage(ctx, chainIDs)
+	nydusImage, err := r.snapshotter.FindNydusImage(ctx, chainIDs)
 	if errdefs.IsNotFound(err) {
 		return nil, fmt.Errorf("image %s is not a nydus image this snapshotter unpacked: %w", named.Name, errdefs.ErrFailedPrecondition)
 	}

@@ -94,14 +94,10 @@ func newTestPreheatFS(t *testing.T, mockSystemd systemd.Systemd) (*fileSystem, *
 	assert.NoError(t, err)
 	t.Cleanup(func() { s.Close() })
 
-	ctx, cancel := context.WithCancel(context.Background())
 	f := &fileSystem{
 		systemd: mockSystemd,
 		store:   s,
-		hosts:   registry.NewHosts(""),
 		gcLock:  &sync.Mutex{},
-		ctx:     ctx,
-		cancel:  cancel,
 	}
 	f.cfg.Store(cfg)
 	f.preheater = newPreheater(f, cfg.Preheat.MaxConcurrentImages)
@@ -431,7 +427,7 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, f *fileSystem) {},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
-				f.Stop()
+				f.Close()
 				assert.ErrorIs(f.PreheatImage(t.Context(), image, mockPreheatCredential), errdefs.ErrUnavailable)
 			},
 		},
@@ -449,7 +445,7 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 			t.Cleanup(func() { preheatPollInterval = prevPollInterval })
 			tc.mock(mockSystemd.EXPECT(), f)
 			if tc.running {
-				t.Cleanup(f.Stop)
+				t.Cleanup(f.Close)
 			}
 
 			tc.expect(t, f, image)

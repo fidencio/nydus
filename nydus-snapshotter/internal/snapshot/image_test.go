@@ -18,7 +18,7 @@ import (
 	nydusfs "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
 )
 
-func TestSnapshotter_NydusImage(t *testing.T) {
+func TestSnapshotter_FindNydusImage(t *testing.T) {
 	tests := []struct {
 		name     string
 		labels   map[string]string
@@ -66,6 +66,16 @@ func TestSnapshotter_NydusImage(t *testing.T) {
 				assert.Nil(image)
 			},
 		},
+		{
+			name:     "empty chain IDs",
+			labels:   mockBootstrapLabels,
+			chainIDs: nil,
+			expect: func(t *testing.T, image *nydusfs.Image, err error) {
+				assert := assert.New(t)
+				assert.ErrorIs(err, errdefs.ErrNotFound)
+				assert.Nil(image)
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -86,7 +96,7 @@ func TestSnapshotter_NydusImage(t *testing.T) {
 			assert.NoError(t, os.CopyFS(mounts[0].Source, mockBootstrapLayer))
 			assert.NoError(t, sn.Commit(t.Context(), mockBootstrapSnapshot, mockBootstrapExtractKey, snapshots.WithLabels(tc.labels)))
 
-			image, err := sn.NydusImage(t.Context(), tc.chainIDs)
+			image, err := sn.FindNydusImage(t.Context(), tc.chainIDs)
 			tc.expect(t, image, err)
 		})
 	}

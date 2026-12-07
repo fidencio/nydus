@@ -54,7 +54,7 @@ func (s *snapshotter) mounts(ctx context.Context, snap storage.Snapshot, info sn
 	// short.
 	var layers []layer
 	if err := s.ms.WithTransaction(ctx, false, func(ctx context.Context) (err error) {
-		layers, err = s.parents(ctx, snap, info)
+		layers, err = listParentLayers(ctx, snap, info)
 		return err
 	}); err != nil {
 		return nil, err
@@ -65,7 +65,7 @@ func (s *snapshotter) mounts(ctx context.Context, snap storage.Snapshot, info sn
 	})
 
 	if i < 0 {
-		if err := s.checkUnlabelledNydus(layers); err != nil {
+		if err := checkUnlabelledNydus(layers); err != nil {
 			return nil, err
 		}
 
@@ -115,7 +115,7 @@ func (s *snapshotter) mountImage(ctx context.Context, bootstrap layer) (string, 
 // but no labelled bootstrap. The bootstrap was then unpacked without its
 // labels (Image.Unpack, CRI's fallback unpack, image volumes), and the
 // container would start on a rootfs holding only image/image.boot.
-func (s *snapshotter) checkUnlabelledNydus(layers []layer) error {
+func checkUnlabelledNydus(layers []layer) error {
 	for _, layer := range layers {
 		if labels(layer.info.Labels).isNydusBlob() {
 			return fmt.Errorf("snapshot %s is a nydus data layer without a labelled bootstrap, remove the image and pull it through CRI again: %w", layer.info.Name, errdefs.ErrFailedPrecondition)
@@ -176,9 +176,9 @@ func (s *snapshotter) snapshotFSDirs(layers []layer) []string {
 	return dirs
 }
 
-// parents returns the parent chain of a snapshot, the immediate parent first.
-// It runs in a metadata transaction.
-func (s *snapshotter) parents(ctx context.Context, snap storage.Snapshot, info snapshots.Info) ([]layer, error) {
+// listParentLayers returns the parent chain of a snapshot, the immediate
+// parent first. It runs in a metadata transaction.
+func listParentLayers(ctx context.Context, snap storage.Snapshot, info snapshots.Info) ([]layer, error) {
 	layers := make([]layer, 0, len(snap.ParentIDs))
 	name := info.Parent
 	for _, id := range snap.ParentIDs {

@@ -333,7 +333,7 @@ func (f *fileSystem) waitForUnitToSettle(ctx context.Context, cfg *config.Config
 //	<runtime_dir>/nydusd/<chainID>/config.yaml
 //	  ◀─ rendered NydusConfig (Addr, Repository, Auth, TLS, Prefetch)
 func (f *fileSystem) writeDaemonConfig(ctx context.Context, cfg *config.Config, d *daemon, ref *registry.Reference, prefetchScope string) error {
-	endpoint, err := f.hosts.Resolve(ref.Registry)
+	endpoint, err := registry.NewHosts(cfg.Registry.ConfigPath).Resolve(ref.Registry)
 	if err != nil {
 		return err
 	}

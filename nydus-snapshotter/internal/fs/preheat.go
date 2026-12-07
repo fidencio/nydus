@@ -132,23 +132,23 @@ func (p *Preheat) expired() bool {
 
 // preheater runs up to maxConcurrent image preheats at once.
 type preheater struct {
-	// fs provides config, systemd, store, hosts and config rendering.
+	// fs provides config, systemd and store.
 	fs *fileSystem
 
 	// maxConcurrent is the maximum number of images preheated at once.
 	maxConcurrent int
 
-	// ctx bounds active preheat goroutines until stop is called.
-	ctx context.Context
-
-	// cancel cancels ctx when stop is called.
-	cancel context.CancelFunc
-
-	// wg waits for active preheat goroutines when stop is called.
+	// wg waits for active preheat goroutines when close is called.
 	wg sync.WaitGroup
 
-	// mu guards jobs and serializes cancel with wg.Go.
+	// mu guards closed, cancels and jobs, and serializes close with wg.Go.
 	mu sync.Mutex
+
+	// closed reports whether close has been called.
+	closed bool
+
+	// cancels holds the cancel function of every active preheat job.
+	cancels map[*Preheat]context.CancelFunc
 
 	// jobs holds every active and retained finished preheat by image.
 	jobs map[daemonID]*Preheat
@@ -157,12 +157,10 @@ type preheater struct {
 // newPreheater returns a preheater running at most maxConcurrent preheats at
 // once.
 func newPreheater(fs *fileSystem, maxConcurrent int) *preheater {
-	ctx, cancel := context.WithCancel(context.Background())
 	return &preheater{
 		fs:            fs,
 		maxConcurrent: max(1, maxConcurrent),
-		ctx:           ctx,
-		cancel:        cancel,
+		cancels:       make(map[*Preheat]context.CancelFunc),
 		jobs:          make(map[daemonID]*Preheat),
 	}
 }
@@ -193,7 +191,7 @@ func (p *preheater) PreheatImage(ctx context.Context, image *Image, credential *
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.ctx.Err() != nil {
+	if p.closed {
 		return fmt.Errorf("preheater is stopping: %w", errdefs.ErrUnavailable)
 	}
 
@@ -223,8 +221,19 @@ func (p *preheater) PreheatImage(ctx context.Context, image *Image, credential *
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
+	jobCtx, cancel := context.WithCancel(context.Background())
 	p.jobs[id] = job
-	p.wg.Go(func() { p.runJob(p.ctx, id, image, ref, credential, job) })
+	p.cancels[job] = cancel
+	p.wg.Go(func() {
+		defer func() {
+			cancel()
+			p.mu.Lock()
+			delete(p.cancels, job)
+			p.mu.Unlock()
+		}()
+
+		p.runJob(jobCtx, id, image, ref, credential, job)
+	})
 	return nil
 }
 
@@ -340,10 +349,14 @@ func (p *preheater) cleanupStale(ctx context.Context) {
 	}
 }
 
-// stop rejects new preheats, cancels active ones and waits for them to exit.
-func (p *preheater) stop() {
+// close rejects new preheats, cancels active ones and waits for them to exit.
+func (p *preheater) close() {
 	p.mu.Lock()
-	p.cancel()
+	p.closed = true
+	for _, cancel := range p.cancels {
+		cancel()
+	}
+	clear(p.cancels)
 	p.mu.Unlock()
 
 	p.wg.Wait()
@@ -424,7 +437,7 @@ func (p *preheater) startJob(ctx context.Context, cfg *config.Config, id daemonI
 		return err
 	}
 
-	endpoint, err := p.fs.hosts.Resolve(ref.Registry)
+	endpoint, err := registry.NewHosts(cfg.Registry.ConfigPath).Resolve(ref.Registry)
 	if err != nil {
 		return err
 	}

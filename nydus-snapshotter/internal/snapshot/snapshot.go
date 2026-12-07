@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Package snapshot is the containerd snapshotter: containerd's overlay
-// snapshotter for OCI layers, plus remote nydus layers served by a daemon per
-// image, refer to
+// Package snapshot is the containerd remote snapshotter: containerd's overlay
+// snapshotter for OCI layers, plus remote Nydus layers served by one nydusd
+// daemon per image, refer to
 // https://github.com/containerd/containerd/blob/v2.2.10/plugins/snapshots/overlay/overlay.go
 // and https://github.com/containerd/containerd/blob/main/docs/snapshotters/remote-snapshotter.md.
 package snapshot
@@ -42,8 +42,8 @@ const (
 	metadataOpenTimeout = 10 * time.Second
 )
 
-// Snapshotter is containerd's Snapshotter and Cleaner, plus the release of
-// daemons whose images no snapshot uses.
+// Snapshotter is containerd's Snapshotter and Cleaner, plus daemon
+// reconciliation and bootstrap queries for cache GC and preheat.
 type Snapshotter interface {
 	// Snapshotter is the snapshot API containerd calls.
 	snapshots.Snapshotter
@@ -52,21 +52,60 @@ type Snapshotter interface {
 	// garbage collection.
 	snapshots.Cleaner
 
-	// Run releases unused daemons on every removal and tick until ctx is
-	// done.
-	Run(ctx context.Context)
-
-	// CommittedBlobs returns the IDs of the blobs referenced by committed
+	// ListCommittedBlobs returns the IDs of the blobs referenced by committed
 	// bootstrap layers.
-	CommittedBlobs(ctx context.Context) (map[string]struct{}, error)
+	ListCommittedBlobs(ctx context.Context) (map[string]struct{}, error)
 
-	// NydusImage returns the nydus image whose committed bootstrap layer has
-	// one of chainIDs, the chain IDs of an image's layers. The caller sets
+	// FindNydusImage returns the nydus image whose committed bootstrap layer
+	// has one of chainIDs, the chain IDs of an image's layers. The caller sets
 	// its reference.
-	NydusImage(ctx context.Context, chainIDs []string) (*nydusfs.Image, error)
+	FindNydusImage(ctx context.Context, chainIDs []string) (*nydusfs.Image, error)
+
+	// Run reconciles daemons on every removal and tick until ctx is done.
+	Run(ctx context.Context)
 }
 
-// snapshotter is the nydus Snapshotter.
+// snapshotter is the Nydus Snapshotter: containerd's overlay snapshotter for
+// OCI layers, plus remote Nydus layers served by one nydusd daemon per image.
+//
+// # Callers & Entrypoints
+//
+//	containerd ──▶ Prepare(key, parent, opts)
+//	                 ├─ unpack + nydus-blob label ─▶ commit empty layer ─▶ ErrAlreadyExists
+//	                 │   (containerd skips downloading the remote data blob)
+//	                 └─ other keys                ─▶ createSnapshot ─▶ mounts
+//
+//	containerd ──▶ View(key, parent, opts) / Mounts(key)
+//	                 ├─ unpack of nydus layer     ─▶ bind-mount <root_dir>/snapshots/<id>/fs
+//	                 ├─ no bootstrap in parents   ─▶ overlayfs over all parent fs dirs
+//	                 └─ bootstrap at parent[i]    ─▶ fs.MountImage(bootstrap)
+//	                     └─ overlayfs lowers = [parents[0..i-1]/fs..., <nydusd>/mnt]
+//
+//	containerd ──▶ Commit / Stat / Update / Usage / Walk
+//	                 └─ bolt metadata transactions (<root_dir>/metadata.db)
+//
+//	containerd ──▶ Remove / Cleanup
+//	                 ├─ Remove:  delete metadata record ─▶ triggerReconcile (non-blocking)
+//	                 └─ Cleanup: rm orphan snapshot dirs ─▶ triggerReconcile
+//
+//	gc         ──▶ ListCommittedBlobs()
+//	                 └─ collect blob IDs of every committed bootstrap layer (protect cache GC)
+//
+//	preheat    ──▶ FindNydusImage(chainIDs)
+//	                 └─ locate the committed bootstrap layer matching an image's chain IDs
+//
+//	server     ──▶ Run(ctx) / Close()
+//	                 ├─ Run:   reconcile loop (every 1m or on Remove/Cleanup)
+//	                 │         ─▶ fs.ReconcileDaemons(listUsedImages)
+//	                 └─ Close: close <root_dir>/metadata.db
+//
+// # On-Disk Layout
+//
+//	<root_dir>/
+//	├── metadata.db                    containerd bbolt snapshot metadata store
+//	└── snapshots/<id>/
+//	    ├── fs/                        upper/layer rootfs (or bootstrap image/)
+//	    └── work/                      overlayfs workdir (KindActive only)
 type snapshotter struct {
 	// rootDir is the root directory of snapshots and the metadata store.
 	rootDir string
@@ -80,8 +119,8 @@ type snapshotter struct {
 	// fileSystem serves the nydus images.
 	fileSystem nydusfs.FileSystem
 
-	// release wakes the release worker, buffered by one.
-	release chan struct{}
+	// reconcileCh wakes the reconciliation loop, buffered by one.
+	reconcileCh chan struct{}
 }
 
 // New returns a snapshotter. Snapshots and metadata live under rootDir, as
@@ -123,32 +162,38 @@ func New(rootDir string, fileSystem nydusfs.FileSystem) (Snapshotter, error) {
 	}
 
 	return &snapshotter{
-		rootDir:    rootDir,
-		ms:         ms,
-		options:    options,
-		fileSystem: fileSystem,
-		release:    make(chan struct{}, 1),
+		rootDir:     rootDir,
+		ms:          ms,
+		options:     options,
+		fileSystem:  fileSystem,
+		reconcileCh: make(chan struct{}, 1),
 	}, nil
 }
 
 // Stat returns the info for an active or committed snapshot by name or key.
-func (s *snapshotter) Stat(ctx context.Context, key string) (info snapshots.Info, err error) {
-	err = s.ms.WithTransaction(ctx, false, func(ctx context.Context) error {
+func (s *snapshotter) Stat(ctx context.Context, key string) (snapshots.Info, error) {
+	var info snapshots.Info
+	if err := s.ms.WithTransaction(ctx, false, func(ctx context.Context) (err error) {
 		_, info, _, err = storage.GetInfo(ctx, key)
 		return err
-	})
+	}); err != nil {
+		return snapshots.Info{}, err
+	}
 
-	return info, err
+	return info, nil
 }
 
 // Update updates the info of a snapshot.
-func (s *snapshotter) Update(ctx context.Context, info snapshots.Info, fieldpaths ...string) (newInfo snapshots.Info, err error) {
-	err = s.ms.WithTransaction(ctx, true, func(ctx context.Context) error {
+func (s *snapshotter) Update(ctx context.Context, info snapshots.Info, fieldpaths ...string) (snapshots.Info, error) {
+	var newInfo snapshots.Info
+	if err := s.ms.WithTransaction(ctx, true, func(ctx context.Context) (err error) {
 		newInfo, err = storage.UpdateInfo(ctx, info, fieldpaths...)
 		return err
-	})
+	}); err != nil {
+		return snapshots.Info{}, err
+	}
 
-	return newInfo, err
+	return newInfo, nil
 }
 
 // Usage returns the resources taken by a snapshot: the upper directory of an
@@ -241,7 +286,7 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 		}
 
 		if !snapshotKey(key).isUnpack() {
-			opts = append(opts, s.dropRemoteLabels)
+			opts = append(opts, dropRemoteLabels)
 		}
 
 		if _, err := storage.CommitActive(ctx, key, name, snapshots.Usage(usage), opts...); err != nil {
@@ -253,9 +298,9 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 }
 
 // Remove abandons a snapshot. Its directories are removed by Cleanup and the
-// daemon of its image, once unused, by the release worker: containerd calls
-// Remove from its garbage collector under its metadata lock, so Remove does
-// no slow work and never fails on a daemon.
+// daemon of its image, once unused, by the reconciliation loop: containerd
+// calls Remove from its garbage collector under its metadata lock, so Remove
+// does no slow work and never fails on a daemon.
 func (s *snapshotter) Remove(ctx context.Context, key string) error {
 	if err := s.ms.WithTransaction(ctx, true, func(ctx context.Context) error {
 		if _, _, err := storage.Remove(ctx, key); err != nil {
@@ -267,7 +312,7 @@ func (s *snapshotter) Remove(ctx context.Context, key string) error {
 		return err
 	}
 
-	s.wakeReleaseWorker()
+	s.triggerReconcile()
 	return nil
 }
 
@@ -286,7 +331,7 @@ func (s *snapshotter) Walk(ctx context.Context, fn snapshots.WalkFunc, filters .
 //	[2] remove orphan dirs on disk
 //	    rm -rf  <root_dir>/snapshots/<orphan-id>/
 //
-//	[3] wake release worker to stop any now-unused daemons
+//	[3] trigger daemon reconciliation to stop any now-unused daemons
 func (s *snapshotter) Cleanup(ctx context.Context) error {
 	var dirs []string
 	// Hold a write transaction so no snapshot is created while scanning.
@@ -303,7 +348,7 @@ func (s *snapshotter) Cleanup(ctx context.Context) error {
 		}
 	}
 
-	s.wakeReleaseWorker()
+	s.triggerReconcile()
 	return nil
 }
 
@@ -354,10 +399,7 @@ func (s *snapshotter) createMounts(ctx context.Context, kind snapshots.Kind, key
 
 	mounts, err := s.mounts(ctx, snap, info)
 	if err != nil {
-		if removeErr := s.ms.WithTransaction(ctx, true, func(ctx context.Context) error {
-			_, _, err := storage.Remove(ctx, key)
-			return err
-		}); removeErr != nil {
+		if removeErr := s.Remove(ctx, key); removeErr != nil {
 			log.G(ctx).WithError(removeErr).WithField("key", key).Warn("remove snapshot whose mounts failed")
 		}
 
@@ -384,9 +426,9 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
 	// labels containerd 1.6 copies from image annotations; remoteLabels on
 	// unpack keys only.
 	if snapshotKey(key).isUnpack() {
-		opts = append(opts, s.dropIDMapLabels)
+		opts = append(opts, dropIDMapLabels)
 	} else {
-		opts = append(opts, s.dropRemoteLabels)
+		opts = append(opts, dropRemoteLabels)
 	}
 
 	var td, path string
@@ -487,14 +529,19 @@ func (s *snapshotter) cleanupDirectories(ctx context.Context) ([]string, error) 
 	return cleanup, nil
 }
 
+// errStopWalk stops walkSnapshots early without returning an error.
+var errStopWalk = errors.New("stop snapshot walk")
+
 // walkSnapshots walks the snapshots. A fresh metastore has no snapshots bucket
-// yet, which holds no snapshot. It runs in a metadata transaction.
-func (s *snapshotter) walkSnapshots(ctx context.Context, fn snapshots.WalkFunc) error {
-	if err := storage.WalkInfo(ctx, fn); err != nil && !errdefs.IsNotFound(err) {
-		return err
+// yet, which holds no snapshot. Returning errStopWalk ends the walk cleanly.
+// It runs in a metadata transaction.
+func walkSnapshots(ctx context.Context, fn snapshots.WalkFunc) error {
+	err := storage.WalkInfo(ctx, fn)
+	if errors.Is(err, errStopWalk) || errdefs.IsNotFound(err) {
+		return nil
 	}
 
-	return nil
+	return err
 }
 
 // chownSnapshotFS gives a new snapshot's fs directory the owner its mount

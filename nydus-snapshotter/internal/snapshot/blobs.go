@@ -16,12 +16,12 @@ import (
 	nydusfs "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
 )
 
-// CommittedBlobs returns the IDs of the blobs referenced by committed
+// ListCommittedBlobs returns the IDs of the blobs referenced by committed
 // bootstrap layers.
-func (s *snapshotter) CommittedBlobs(ctx context.Context) (map[string]struct{}, error) {
+func (s *snapshotter) ListCommittedBlobs(ctx context.Context) (map[string]struct{}, error) {
 	var dirs []string
 	if err := s.ms.WithTransaction(ctx, false, func(ctx context.Context) error {
-		return s.walkSnapshots(ctx, func(ctx context.Context, info snapshots.Info) error {
+		return walkSnapshots(ctx, func(ctx context.Context, info snapshots.Info) error {
 			if info.Kind != snapshots.KindCommitted || !labels(info.Labels).isNydusBootstrap() {
 				return nil
 			}
@@ -38,8 +38,12 @@ func (s *snapshotter) CommittedBlobs(ctx context.Context) (map[string]struct{}, 
 		return nil, err
 	}
 
-	blobs := map[string]struct{}{}
+	blobs := make(map[string]struct{})
 	for _, dir := range dirs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		// A bootstrap layer without a readable image dir never starts a
 		// daemon, and must not stop GC of every other blob.
 		layer, err := nydusfs.NewBootstrapLayer(dir)

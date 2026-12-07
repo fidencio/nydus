@@ -18,16 +18,24 @@ import (
 	nydusfs "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
 )
 
-// NydusImage returns the nydus image whose committed bootstrap layer has one
-// of chainIDs, the chain IDs of an image's layers. The caller sets its
+// FindNydusImage returns the nydus image whose committed bootstrap layer has
+// one of chainIDs, the chain IDs of an image's layers. The caller sets its
 // reference.
-func (s *snapshotter) NydusImage(ctx context.Context, chainIDs []string) (*nydusfs.Image, error) {
+func (s *snapshotter) FindNydusImage(ctx context.Context, chainIDs []string) (*nydusfs.Image, error) {
+	if len(chainIDs) == 0 {
+		return nil, fmt.Errorf("no layer of the image is a nydus bootstrap layer this snapshotter unpacked: %w", errdefs.ErrNotFound)
+	}
+
 	var image *nydusfs.Image
 	if err := s.ms.WithTransaction(ctx, false, func(ctx context.Context) error {
-		return s.walkSnapshots(ctx, func(ctx context.Context, info snapshots.Info) error {
+		return walkSnapshots(ctx, func(ctx context.Context, info snapshots.Info) error {
 			bootstrapLabels := labels(info.Labels)
+			if info.Kind != snapshots.KindCommitted || !bootstrapLabels.isNydusBootstrap() {
+				return nil
+			}
+
 			chainID := bootstrapLabels[labelSnapshotRef]
-			if image != nil || info.Kind != snapshots.KindCommitted || !bootstrapLabels.isNydusBootstrap() || !slices.Contains(chainIDs, chainID) {
+			if !slices.Contains(chainIDs, chainID) {
 				return nil
 			}
 
@@ -41,7 +49,7 @@ func (s *snapshotter) NydusImage(ctx context.Context, chainIDs []string) (*nydus
 			}
 
 			image = &nydusfs.Image{ChainID: chainID, SnapshotFSDir: s.snapshotFSDir(id)}
-			return nil
+			return errStopWalk
 		})
 	}); err != nil {
 		return nil, err

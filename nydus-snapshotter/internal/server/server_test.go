@@ -49,7 +49,7 @@ func TestNew(t *testing.T) {
 				resp, err := s.healthServer.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{})
 				assert.NoError(err)
 				assert.Equal(grpc_health_v1.HealthCheckResponse_NOT_SERVING, resp.GetStatus())
-				s.Stop()
+				s.Close()
 				reopened, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
 				assert.NoError(err)
 				assert.NoError(reopened.Close())
@@ -142,17 +142,18 @@ func TestNew(t *testing.T) {
 	}
 }
 
-func TestServer_Serve(t *testing.T) {
+func TestServer_Run(t *testing.T) {
 	tests := []struct {
 		name   string
 		expect func(t *testing.T, cfg *config.Config, s *Server)
 	}{
 		{
-			name: "serve the snapshot API until stopped",
+			name: "serve the snapshot API until canceled",
 			expect: func(t *testing.T, cfg *config.Config, s *Server) {
 				assert := assert.New(t)
+				runCtx, cancelRun := context.WithCancel(t.Context())
 				served := make(chan error, 1)
-				go func() { served <- s.Serve() }()
+				go func() { served <- s.Run(runCtx) }()
 				conn, err := grpc.NewClient("unix://"+cfg.GRPC.Addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 				assert.NoError(err)
 				defer conn.Close()
@@ -166,7 +167,7 @@ func TestServer_Serve(t *testing.T) {
 					return err == nil && resp.GetStatus() == grpc_health_v1.HealthCheckResponse_SERVING
 				}, 10*time.Second, 10*time.Millisecond)
 
-				s.Stop()
+				cancelRun()
 				assert.NoError(<-served)
 				resp, err := s.healthServer.Check(ctx, &grpc_health_v1.HealthCheckRequest{})
 				assert.NoError(err)
@@ -186,8 +187,7 @@ func TestServer_Serve(t *testing.T) {
 				assert.NoError(err)
 				defer listener.Close()
 
-				assert.ErrorContains(s.Serve(), "is served by another process")
-				s.Stop()
+				assert.ErrorContains(s.Run(t.Context()), "is served by another process")
 				assert.FileExists(cfg.GRPC.Addr)
 				reopened, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
 				assert.NoError(err)
@@ -195,11 +195,12 @@ func TestServer_Serve(t *testing.T) {
 			},
 		},
 		{
-			name: "return at once when stopped before",
+			name: "return at once when context is already canceled",
 			expect: func(t *testing.T, cfg *config.Config, s *Server) {
 				assert := assert.New(t)
-				s.Stop()
-				assert.NoError(s.Serve())
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				assert.NoError(s.Run(ctx))
 				_, err := os.Stat(cfg.GRPC.Addr)
 				assert.ErrorIs(err, os.ErrNotExist)
 			},

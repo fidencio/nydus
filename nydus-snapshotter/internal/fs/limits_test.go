@@ -21,7 +21,6 @@ import (
 	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	nydusdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd/mocks"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd"
 	systemdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd/mocks"
@@ -159,7 +158,6 @@ func TestFileSystem_ReloadConfig(t *testing.T) {
 				systemd:         mockSystemd,
 				store:           s,
 				keychain:        keychainmocks.NewMockKeychain(ctl),
-				hosts:           registry.NewHosts(""),
 				driver:          drivermocks.NewMockDriver(ctl),
 				newDaemonClient: func(string) nydusd.Client { return nydusdmocks.NewMockClient(ctl) },
 				daemonLocker:    kmutex.New(),

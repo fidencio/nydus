@@ -6,74 +6,9 @@
 
 //go:generate mockgen -destination mocks/fs_mock.go -source fs.go -package mocks
 
-// Package fs is the remote file system behind the snapshotter: it manages one
-// nydusd systemd unit per Nydus image (keyed by bootstrap ChainID), mounts
-// each image's rootfs, keeps registry credentials fresh, runs image preheats
-// and exports daemon metrics.
-//
-// # Callers & Entrypoints
-//
-//	snapshotter ──▶ MountImage(image)
-//	                  ├─ lock(chainID)
-//	                  ├─ already active & healthy ─▶ return mountpoint
-//	                  ├─ resolve registry endpoint + credential (keychain)
-//	                  ├─ link bootstrap & blob metas into <cache_dir> (under gcLock)
-//	                  ├─ write config.yaml on tmpfs & persist metadata (nydusd.db)
-//	                  ├─ start systemd unit nydusd-<id>.service (under system-nydusd.slice)
-//	                  └─ wait ready & probe daemon API ─▶ return <root_dir>/nydusd/<id>/mnt
-//
-//	snapshotter ──▶ ReconcileDaemons(used)
-//	                  ├─ retry deferred cgroup limits (limits.go)
-//	                  ├─ listDaemonStates(systemd) ∪ store.ListDaemons(nydusd.db)
-//	                  ├─ parallel reconcile (maxConcurrentDaemons = 8):
-//	                  │   ├─ unused or exited ─▶ StopUnit, unmount, rm files, DeleteDaemon
-//	                  │   └─ active & in-use  ─▶ probeDaemons (health check, warn once)
-//	                  └─ update RunningDaemonGauge / UnresponsiveDaemonGauge
-//
-//	gc          ──▶ ListRunningBlobs()
-//	                  ├─ read blob IDs of every daemon in nydusd.db
-//	                  └─ verify no running systemd unit lacks metadata (protect cache GC)
-//
-//	config.Watch ─▶ ReloadConfig(cfg)
-//	                  ├─ swap atomic cfg pointer (new daemons pick up full config)
-//	                  └─ apply cgroup limits immediately to slice & running daemons
-//
-//	preheat.Svc ──▶ PreheatImage(image, credential) / StatPreheat(chainID)
-//	                  ├─ enforce max_concurrent_images, deduplicate active image
-//	                  ├─ render preheat config on tmpfs, start nydusd-preheat-<id>.service
-//	                  ├─ poll unit exit & state.json (live blob progress)
-//	                  └─ record preheated/failed blobs in nydusd.db, clean tmpfs, retain 24h
-//
-//	metrics.Srv ──▶ Gather()
-//	                  ├─ list daemons from nydusd.db (skip if empty)
-//	                  ├─ scrape each daemon socket /metrics in parallel (2s timeout)
-//	                  └─ attach chain_id + image labels & merge MetricFamilies
-//
-//	server      ──▶ Serve() / Stop()
-//	                  ├─ Serve: if kube_secret enabled, watch K8s Secrets (keychain.Run)
-//	                  │         ─▶ workqueue (credentialSyncer) ─▶ PUT /api/v1/backend/auth/basic
-//	                  └─ Stop:  cancel syncer, stop active preheats (preheater.stop), wg.Wait
-//
-// # On-Disk & Runtime Layout
-//
-//	<root_dir>/
-//	├── nydusd.db                           persisted daemon & blob metadata (store)
-//	├── cache/                              shared blob cache (protected by gcLock)
-//	└── nydusd/<id>/
-//	    ├── image.boot                      hard-linked bootstrap
-//	    └── mnt/                            FUSE mountpoint
-//
-//	<runtime_dir>/ (tmpfs, credentials never hit disk)
-//	├── nydusd/
-//	│   ├── <id>.sock                       daemon HTTP API & /metrics unix socket
-//	│   └── <id>/config.yaml                rendered daemon config (incl. auth)
-//	└── preheat/<id>/
-//	    ├── config.yaml                     rendered preheat config (incl. auth)
-//	    └── state.json                      live blob download progress
-//
-//	systemd: system-nydusd.slice
-//	├── nydusd-<id>.service                 long-running image daemon
-//	└── nydusd-preheat-<id>.service         oneshot preheat worker
+// Package fs is the remote file system behind the snapshotter: it runs one
+// nydus daemon per image as a systemd unit, mounts it and keeps its registry
+// credential current.
 package fs
 
 import (
@@ -122,15 +57,18 @@ type Image struct {
 	// Ref is the image reference blobs are read from.
 	Ref string
 
-	// SnapshotFSDir is the bootstrap snapshot's fs dir holding image/.
+	// SnapshotFSDir is the bootstrap snapshot's fs directory, formatted as
+	// <root_dir>/snapshots/<snapshot_id>/fs (e.g.
+	// /var/lib/nydus-snapshotter/snapshots/42/fs), holding image/image.boot
+	// and image/<blob>.blob.meta.
 	SnapshotFSDir string
 
 	// PrefetchScope overrides the configured prefetch scope when set.
 	PrefetchScope string
 }
 
-// UsedFunc returns the chain IDs of the images snapshots still use.
-type UsedFunc func(ctx context.Context) (map[string]struct{}, error)
+// ListUsedImagesFunc returns the chain IDs of the images snapshots still use.
+type ListUsedImagesFunc func(ctx context.Context) (map[string]struct{}, error)
 
 // FileSystem serves the images of one nydus format version.
 type FileSystem interface {
@@ -144,7 +82,7 @@ type FileSystem interface {
 	// ReconcileDaemons stops every daemon whose image is no longer used,
 	// forgets daemons that are gone, probes active daemons and retries
 	// deferred cgroup limits.
-	ReconcileDaemons(ctx context.Context, used UsedFunc) error
+	ReconcileDaemons(ctx context.Context, listUsedImages ListUsedImagesFunc) error
 
 	// ListRunningBlobs returns the IDs of the blobs every recorded daemon
 	// references. It fails while a daemon runs without metadata, because
@@ -165,18 +103,84 @@ type FileSystem interface {
 	// StatPreheat returns the preheat of the image of a chain ID.
 	StatPreheat(chainID string) (*Preheat, error)
 
-	// Serve keeps the registry credentials of the daemons current until Stop:
-	// with kube_secret it watches the keychain and syncs changed credentials
-	// to the daemons reading with them.
-	Serve()
+	// Run keeps the registry credentials of the daemons current until ctx is
+	// done: with kube_secret it watches the keychain and syncs changed
+	// credentials to the daemons reading with them.
+	Run(ctx context.Context)
 
-	// Stop stops the credential syncer and cancels active preheats, waiting
-	// for them to exit.
-	Stop()
+	// Close rejects new preheats, cancels active preheats and waits for them
+	// to exit.
+	Close()
 }
 
-// fileSystem is the Nydus v3 FileSystem: one systemd unit per image, keyed
-// by the bootstrap layer's chain ID.
+// fileSystem is the Nydus v3 FileSystem: it manages one nydusd systemd unit
+// per Nydus image (keyed by bootstrap ChainID), mounts each image's rootfs,
+// keeps registry credentials fresh, runs image preheats and exports daemon
+// metrics.
+//
+// # Callers & Entrypoints
+//
+//	snapshotter ──▶ MountImage(image)
+//	                  ├─ lock(chainID)
+//	                  ├─ already active & healthy ─▶ return mountpoint
+//	                  ├─ resolve registry endpoint + credential (keychain)
+//	                  ├─ link bootstrap & blob metas into <cache_dir> (under gcLock)
+//	                  ├─ write config.yaml on tmpfs & persist metadata (nydusd.db)
+//	                  ├─ start systemd unit nydusd-<id>.service (under system-nydusd.slice)
+//	                  └─ wait ready & probe daemon API ─▶ return <root_dir>/nydusd/<id>/mnt
+//
+//	snapshotter ──▶ ReconcileDaemons(listUsedImages)
+//	                  ├─ retry deferred cgroup limits (limits.go)
+//	                  ├─ listDaemonStates(systemd) ∪ store.ListDaemons(nydusd.db)
+//	                  ├─ parallel reconcile (maxConcurrentDaemons = 8):
+//	                  │   ├─ unused or exited ─▶ StopUnit, unmount, rm files, DeleteDaemon
+//	                  │   └─ active & in-use  ─▶ probeDaemons (health check, warn once)
+//	                  └─ update RunningDaemonGauge / UnresponsiveDaemonGauge
+//
+//	gc          ──▶ ListRunningBlobs()
+//	                  ├─ read blob IDs of every daemon in nydusd.db
+//	                  └─ verify no running systemd unit lacks metadata (protect cache GC)
+//
+//	config.Watch ─▶ ReloadConfig(cfg)
+//	                  ├─ swap atomic cfg pointer (new daemons pick up full config)
+//	                  └─ apply cgroup limits immediately to slice & running daemons
+//
+//	preheat.Svc ──▶ PreheatImage(image, credential) / StatPreheat(chainID)
+//	                  ├─ enforce max_concurrent_images, deduplicate active image
+//	                  ├─ render preheat config on tmpfs, start nydusd-preheat-<id>.service
+//	                  ├─ poll unit exit & state.json (live blob progress)
+//	                  └─ record preheated/failed blobs in nydusd.db, clean tmpfs, retain 24h
+//
+//	metrics.Srv ──▶ Gather()
+//	                  ├─ list daemons from nydusd.db (skip if empty)
+//	                  ├─ scrape each daemon socket /metrics in parallel (2s timeout)
+//	                  └─ attach chain_id + image labels & merge MetricFamilies
+//
+//	server      ──▶ Run(ctx) / Close()
+//	                  ├─ Run:   if kube_secret enabled, watch K8s Secrets (keychain.Run)
+//	                  │         ─▶ workqueue (credentialSyncer) ─▶ PUT /api/v1/backend/auth/basic
+//	                  └─ Close: cancel active preheats & wait for them to exit (preheater.close)
+//
+// # On-Disk & Runtime Layout
+//
+//	<root_dir>/
+//	├── nydusd.db                           persisted daemon & blob metadata (store)
+//	├── cache/                              shared blob cache (protected by gcLock)
+//	└── nydusd/<id>/
+//	    ├── image.boot                      hard-linked bootstrap
+//	    └── mnt/                            FUSE mountpoint
+//
+//	<runtime_dir>/ (tmpfs, credentials never hit disk)
+//	├── nydusd/
+//	│   ├── <id>.sock                       daemon HTTP API & /metrics unix socket
+//	│   └── <id>/config.yaml                rendered daemon config (incl. auth)
+//	└── preheat/<id>/
+//	    ├── config.yaml                     rendered preheat config (incl. auth)
+//	    └── state.json                      live blob download progress
+//
+//	systemd: system-nydusd.slice
+//	├── nydusd-<id>.service                 long-running image daemon
+//	└── nydusd-preheat-<id>.service         oneshot preheat worker
 type fileSystem struct {
 	// cfg is the current config, swapped on reload.
 	cfg atomic.Pointer[config.Config]
@@ -189,9 +193,6 @@ type fileSystem struct {
 
 	// keychain resolves registry credentials.
 	keychain keychain.Keychain
-
-	// hosts resolves registry endpoints from certs.d.
-	hosts *registry.Hosts
 
 	// driver mounts images.
 	driver driver.Driver
@@ -221,18 +222,6 @@ type fileSystem struct {
 	// cgroupLimitsDeferred reports limits ReconcileDaemons still has to apply:
 	// a slice memory.max deferred until usage drops, or limits that failed.
 	cgroupLimitsDeferred atomic.Bool
-
-	// ctx bounds background workers started by Serve until Stop is called.
-	ctx context.Context
-
-	// cancel cancels ctx when Stop is called.
-	cancel context.CancelFunc
-
-	// stopMu serializes cancel in Stop with starting workers in Serve.
-	stopMu sync.Mutex
-
-	// wg waits for background workers started by Serve.
-	wg sync.WaitGroup
 }
 
 // New returns the Nydus v3 file system. It starts the daemon slice with its
@@ -249,32 +238,26 @@ type fileSystem struct {
 //	[3] clean stale preheats from a previous run
 //	    cleanupStale  ─▶ StopUnit nydusd-preheat-*.service & rm -rf <runtime_dir>/preheat/<chainID>
 func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, store store.Store, keychain keychain.Keychain, gcLock sync.Locker) (FileSystem, error) {
-	for _, dir := range []string{cfg.CacheDir(), cfg.DaemonRootsDir(), cfg.DaemonRuntimesDir(), cfg.PreheatRuntimesDir()} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, fmt.Errorf("create %s: %w", dir, err)
-		}
-	}
-
 	mountDriver, err := driver.New(cfg.Nydusd.Driver)
 	if err != nil {
 		return nil, err
 	}
 
-	fsCtx, cancel := context.WithCancel(context.Background())
 	fs := &fileSystem{
 		systemd:         systemd,
 		store:           store,
 		keychain:        keychain,
-		hosts:           registry.NewHosts(cfg.Registry.ConfigPath),
 		driver:          mountDriver,
 		newDaemonClient: nydusd.NewClient,
 		daemonLocker:    kmutex.New(),
 		gcLock:          gcLock,
-		ctx:             fsCtx,
-		cancel:          cancel,
 	}
 	fs.cfg.Store(cfg)
 	fs.preheater = newPreheater(fs, cfg.Preheat.MaxConcurrentImages)
+
+	if err := fs.prepare(); err != nil {
+		return nil, err
+	}
 
 	deferred, err := fs.limitSlice(ctx, cfg)
 	if err != nil {
@@ -391,7 +374,7 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 //	[3] partition by snapshot usage (used) and unit state
 //	    unused or not running ─▶ reconcileDaemon in parallel (lock ─▶ recheck ─▶ stopDaemon)
 //	    in use & active       ─▶ probeDaemons (health check, warn once on hang)
-func (f *fileSystem) ReconcileDaemons(ctx context.Context, used UsedFunc) error {
+func (f *fileSystem) ReconcileDaemons(ctx context.Context, listUsedImages ListUsedImagesFunc) error {
 	// Retry deferred limits: usage may have dropped below a memory.max, and
 	// what failed may work now.
 	if f.cgroupLimitsDeferred.Load() {
@@ -422,7 +405,7 @@ func (f *fileSystem) ReconcileDaemons(ctx context.Context, used UsedFunc) error 
 
 	// Mark the images in use with one walk; only the other daemons are
 	// checked again under their lock.
-	usedChainIDs, err := used(ctx)
+	usedChainIDs, err := listUsedImages(ctx)
 	if err != nil {
 		return err
 	}
@@ -449,7 +432,7 @@ func (f *fileSystem) ReconcileDaemons(ctx context.Context, used UsedFunc) error 
 	// One that fails keeps its error and does not hold up the others.
 	errs := make([]error, len(reconcileIDs))
 	workqueue.ParallelizeUntil(ctx, maxConcurrentDaemons, len(reconcileIDs), func(i int) {
-		if err := f.reconcileDaemon(ctx, cfg, reconcileIDs[i], used); err != nil {
+		if err := f.reconcileDaemon(ctx, cfg, reconcileIDs[i], listUsedImages); err != nil {
 			errs[i] = fmt.Errorf("reconcile %s: %w", reconcileIDs[i].Unit(), err)
 		}
 	})
@@ -502,44 +485,33 @@ func (f *fileSystem) ListRunningBlobs(ctx context.Context) (map[string]struct{},
 	return blobs, nil
 }
 
-// Serve keeps the registry credentials of the daemons current until Stop: with
-// kube_secret it watches the keychain and syncs changed credentials to the
-// daemons reading with them.
+// Run keeps the registry credentials of the daemons current until ctx is done:
+// with kube_secret it watches the keychain and syncs changed credentials to
+// the daemons reading with them.
 //
 //	[1] without kube_secret ─▶ return immediately
 //
 //	[2] with kube_secret
 //	    keychain.Run(ctx, syncer.enqueue) ─▶ watch Secret changes
 //	    syncer.run(ctx)                   ─▶ sync updated credentials via workqueue
-func (f *fileSystem) Serve() {
+func (f *fileSystem) Run(ctx context.Context) {
 	// Only the credentials of kube_secret change behind the snapshotter.
 	if !f.cfg.Load().Keychain.KubeSecret.Enable {
 		return
 	}
 
 	syncer := newCredentialSyncer(f.keychain, f.store, f.newDaemonClient)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 
-	f.stopMu.Lock()
-	if f.ctx.Err() != nil {
-		f.stopMu.Unlock()
-		return
-	}
-	f.wg.Go(func() { f.keychain.Run(f.ctx, syncer.enqueue) })
-	f.wg.Go(func() { syncer.run(f.ctx) })
-	f.stopMu.Unlock()
-
-	f.wg.Wait()
+	wg.Go(func() { f.keychain.Run(ctx, syncer.enqueue) })
+	syncer.run(ctx)
 }
 
-// Stop stops the credential syncer and cancels active preheats, waiting for
-// them to exit.
-func (f *fileSystem) Stop() {
-	f.stopMu.Lock()
-	f.cancel()
-	f.stopMu.Unlock()
-
-	f.preheater.stop()
-	f.wg.Wait()
+// Close rejects new preheats, cancels active preheats and waits for them to
+// exit.
+func (f *fileSystem) Close() {
+	f.preheater.close()
 }
 
 // probeDaemons checks the health of the daemons in use, reporting each once
@@ -585,7 +557,7 @@ func (f *fileSystem) probeDaemons(ctx context.Context, cfg *config.Config, ids [
 
 // reconcileDaemon stops the daemon of an image when unused, or records an
 // unexpected exit when in use and no longer running.
-func (f *fileSystem) reconcileDaemon(ctx context.Context, cfg *config.Config, id daemonID, used UsedFunc) error {
+func (f *fileSystem) reconcileDaemon(ctx context.Context, cfg *config.Config, id daemonID, listUsedImages ListUsedImagesFunc) error {
 	if err := f.daemonLocker.Lock(ctx, string(id)); err != nil {
 		return err
 	}
@@ -593,7 +565,7 @@ func (f *fileSystem) reconcileDaemon(ctx context.Context, cfg *config.Config, id
 
 	// Count users under the lock, so a container prepared meanwhile keeps
 	// its daemon.
-	usedChainIDs, err := used(ctx)
+	usedChainIDs, err := listUsedImages(ctx)
 	if err != nil {
 		return err
 	}
@@ -658,4 +630,17 @@ func (f *fileSystem) listDaemonStates(ctx context.Context, cfg *config.Config) (
 	}
 
 	return states, nil
+}
+
+// prepare creates the persistent and runtime directories required by the file
+// system.
+func (f *fileSystem) prepare() error {
+	cfg := f.cfg.Load()
+	for _, dir := range []string{cfg.CacheDir(), cfg.DaemonRootsDir(), cfg.DaemonRuntimesDir(), cfg.PreheatRuntimesDir()} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create %s: %w", dir, err)
+		}
+	}
+
+	return nil
 }

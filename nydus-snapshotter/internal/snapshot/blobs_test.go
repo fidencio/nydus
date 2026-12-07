@@ -17,7 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestSnapshotter_CommittedBlobs(t *testing.T) {
+func TestSnapshotter_ListCommittedBlobs(t *testing.T) {
 	tests := []struct {
 		name   string
 		labels map[string]string
@@ -27,10 +27,10 @@ func TestSnapshotter_CommittedBlobs(t *testing.T) {
 			name: "no blobs in a fresh metastore",
 			expect: func(t *testing.T, sn Snapshotter) {
 				assert := assert.New(t)
-				blobs, err := sn.CommittedBlobs(t.Context())
+				blobs, err := sn.ListCommittedBlobs(t.Context())
 				assert.NoError(err)
 				assert.Empty(blobs)
-				used, err := sn.(*snapshotter).usedImages(t.Context())
+				used, err := sn.(*snapshotter).listUsedImages(t.Context())
 				assert.NoError(err)
 				assert.Empty(used)
 			},
@@ -40,7 +40,7 @@ func TestSnapshotter_CommittedBlobs(t *testing.T) {
 			labels: mockBootstrapLabels,
 			expect: func(t *testing.T, sn Snapshotter) {
 				assert := assert.New(t)
-				blobs, err := sn.CommittedBlobs(t.Context())
+				blobs, err := sn.ListCommittedBlobs(t.Context())
 				assert.NoError(err)
 				assert.Equal(map[string]struct{}{mockBlobID: {}}, blobs)
 			},
@@ -57,9 +57,9 @@ func TestSnapshotter_CommittedBlobs(t *testing.T) {
 				assert.NoError(os.Remove(metadata))
 				assert.NoError(os.Mkdir(metadata, 0o755))
 
-				_, err = sn.CommittedBlobs(ctx)
+				_, err = sn.ListCommittedBlobs(ctx)
 				assert.Error(err)
-				_, err = sn.(*snapshotter).usedImages(ctx)
+				_, err = sn.(*snapshotter).listUsedImages(ctx)
 				assert.Error(err)
 				_, err = sn.Mounts(ctx, "active")
 				assert.Error(err)
@@ -76,7 +76,7 @@ func TestSnapshotter_CommittedBlobs(t *testing.T) {
 				assert.NoError(err)
 				assert.NoError(sn.Commit(t.Context(), "forged", key, snapshots.WithLabels(mockBootstrapLabels)))
 
-				blobs, err := sn.CommittedBlobs(t.Context())
+				blobs, err := sn.ListCommittedBlobs(t.Context())
 				assert.NoError(err)
 				assert.Equal(map[string]struct{}{mockBlobID: {}}, blobs)
 			},

@@ -148,7 +148,7 @@ func (m idMapping) rootID() (int, error) {
 
 // dropIDMapLabels removes the uid/gid mapping labels from a snapshot of an
 // unpack key, which image annotations could otherwise set on containerd 1.6.
-func (s *snapshotter) dropIDMapLabels(info *snapshots.Info) error {
+func dropIDMapLabels(info *snapshots.Info) error {
 	delete(info.Labels, snapshots.LabelSnapshotUIDMapping)
 	delete(info.Labels, snapshots.LabelSnapshotGIDMapping)
 	return nil
@@ -156,7 +156,7 @@ func (s *snapshotter) dropIDMapLabels(info *snapshots.Info) error {
 
 // dropRemoteLabels removes remoteLabels from a snapshot whose key is not an
 // unpack key.
-func (s *snapshotter) dropRemoteLabels(info *snapshots.Info) error {
+func dropRemoteLabels(info *snapshots.Info) error {
 	for _, label := range remoteLabels {
 		delete(info.Labels, label)
 	}

@@ -130,17 +130,11 @@ type Server struct {
 	// metricsServer serves /metrics; nil when disabled.
 	metricsServer *metrics.Server
 
-	// ctx is the context of the background workers.
-	ctx context.Context
-
-	// cancel stops the background workers.
-	cancel context.CancelFunc
-
-	// wg waits for the background workers.
-	wg sync.WaitGroup
+	// closeOnce ensures Close releases owned resources at most once.
+	closeOnce sync.Once
 }
 
-// New creates a new snapshotter server. Nothing runs until Serve.
+// New creates a new snapshotter server. Nothing runs until Run.
 //
 //	[1] create persistent & runtime root dirs (0700)
 //	    mkdir -p  <root_dir>, <runtime_dir>
@@ -152,7 +146,7 @@ type Server struct {
 //
 //	[3] prepare HTTP metrics & gRPC servers (health starts NOT_SERVING)
 //	    RegisterSnapshotsServer, RegisterNydusSnapshotterServer, RegisterHealthServer
-func New(ctx context.Context, cfg *config.Config) (*Server, error) {
+func New(ctx context.Context, cfg *config.Config) (srv *Server, err error) {
 	// Initialize the root and runtime directories.
 	for _, dir := range []string{cfg.RootDir, cfg.RuntimeDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -164,6 +158,11 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		cfg:     cfg,
 		systemd: systemd.New(),
 	}
+	defer func() {
+		if err != nil {
+			server.Close()
+		}
+	}()
 
 	// Initialize the store.
 	s, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
@@ -180,7 +179,9 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	// GC's start lock.
 	server.gc = gc.New(cfg, server.store,
 		func(ctx context.Context) (map[string]struct{}, error) { return server.fileSystem.ListRunningBlobs(ctx) },
-		func(ctx context.Context) (map[string]struct{}, error) { return server.snapshotter.CommittedBlobs(ctx) },
+		func(ctx context.Context) (map[string]struct{}, error) {
+			return server.snapshotter.ListCommittedBlobs(ctx)
+		},
 	)
 
 	fileSystem, err := fs.New(ctx, cfg, server.systemd, server.store, server.keychain, server.gc.DaemonStartLock())
@@ -223,47 +224,27 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	nydussnapshotterv1.RegisterNydusSnapshotterServer(server.grpcServer, preheat.NewService(server.resolver, server.fileSystem))
 	grpc_health_v1.RegisterHealthServer(server.grpcServer, server.healthServer)
 
-	// Initialize the context of the background workers.
-	server.ctx, server.cancel = context.WithCancel(ctx)
-
 	return server, nil
 }
 
-// Serve starts the snapshotter server.
+// Run starts the snapshotter server and blocks until ctx is done or a fatal
+// serve error occurs, then gracefully shuts down. Daemons and their mounts
+// keep running.
 //
-//	[1] launch background workers
-//	    snapshotter.Run (reconcile loop), gc.Run, fileSystem.Serve (credential syncer),
-//	    cfg.Watch (reload), credential sync ─▶ health SERVING, metricsServer.Serve
-//
-//	[2] bind gRPC unix socket & notify systemd ready
+//	[1] bind gRPC unix socket
 //	    listen    <grpc.addr> (default /run/nydus-snapshotter/nydus-snapshotter.sock)
+//
+//	[2] launch background workers & notify systemd ready
+//	    snapshotter.Run, gc.Run, fileSystem.Run, cfg.Watch, health SERVING, metricsServer.Run
 //	    SdNotify  READY=1
 //
-//	[3] serve gRPC requests until Stop
-func (s *Server) Serve() error {
-	// Serve the background workers.
-	s.wg.Go(func() { s.snapshotter.Run(s.ctx) })
-	s.wg.Go(func() { s.gc.Run(s.ctx) })
-	s.wg.Go(func() { s.fileSystem.Serve() })
-	s.wg.Go(func() { s.cfg.Watch(s.ctx, s.fileSystem.ReloadConfig) })
+//	[3] serve gRPC until ctx.Done() or serve error, then graceful shutdown
+//	    SdNotify STOPPING=1 ─▶ gRPC GracefulStop ─▶ cancel workers & wg.Wait ─▶ Close()
+func (s *Server) Run(ctx context.Context) error {
+	defer s.Close()
 
-	// Serve the health status, which is SERVING once the registry
-	// credentials are synced.
-	s.wg.Go(func() {
-		if !s.waitForCredentialSync(s.ctx) {
-			return
-		}
-
-		s.healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
-	})
-
-	// Serve the metrics server.
-	if s.metricsServer != nil {
-		s.wg.Go(func() {
-			if err := s.metricsServer.Serve(); err != nil {
-				log.L.WithError(err).Error("serve metrics")
-			}
-		})
+	if ctx.Err() != nil {
+		return nil
 	}
 
 	listener, err := s.newGRPCListener()
@@ -272,40 +253,112 @@ func (s *Server) Serve() error {
 	}
 	defer listener.Close()
 
+	// Use a dedicated worker context so background workers stay alive while
+	// in-flight gRPC calls drain during GracefulStop.
+	workerCtx, cancelWorkers := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+
+	wg.Go(func() { s.snapshotter.Run(workerCtx) })
+	wg.Go(func() { s.gc.Run(workerCtx) })
+	wg.Go(func() { s.fileSystem.Run(workerCtx) })
+	wg.Go(func() { s.cfg.Watch(workerCtx, s.fileSystem.ReloadConfig) })
+
+	// Serve the health status, which is SERVING once the registry
+	// credentials are synced.
+	wg.Go(func() {
+		if !s.waitForCredentialSync(workerCtx) {
+			return
+		}
+
+		s.healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	})
+
+	// Serve the metrics server.
+	if s.metricsServer != nil {
+		wg.Go(func() {
+			if err := s.metricsServer.Run(workerCtx); err != nil {
+				log.G(workerCtx).WithError(err).Error("serve metrics")
+			}
+		})
+	}
+
 	// Notify systemd. The listener is bound, so containerd's calls queue
 	// until the gRPC server accepts them.
 	if _, err := sddaemon.SdNotify(false, sddaemon.SdNotifyReady); err != nil {
-		log.L.WithError(err).Warn("notify systemd ready")
+		log.G(ctx).WithError(err).Warn("notify systemd ready")
 	}
 
 	// Serve the gRPC server.
-	log.L.WithField("address", s.cfg.GRPC.Addr).Info("serving snapshotter")
-	if err := s.grpcServer.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-		return err
+	serveErr := make(chan error, 1)
+	go func() {
+		log.G(ctx).WithField("address", s.cfg.GRPC.Addr).Info("serving snapshotter")
+		err := s.grpcServer.Serve(listener)
+		if errors.Is(err, grpc.ErrServerStopped) {
+			err = nil
+		}
+
+		serveErr <- err
+	}()
+
+	select {
+	case err = <-serveErr:
+	case <-ctx.Done():
+		log.G(ctx).Info("stopping nydus-snapshotter")
+		s.stopGRPC()
+		err = <-serveErr
 	}
 
-	return nil
+	// Stop the background workers and metrics server before Close tears down
+	// preheats, stores and client connections.
+	cancelWorkers()
+	wg.Wait()
+	return err
 }
 
-// Stop stops the snapshotter server. Daemons and their mounts keep running.
-//
-//	[1] notify systemd & drain gRPC (mark health NOT_SERVING)
-//	    SdNotify  STOPPING=1
-//	    GracefulStop (force Stop after gracefulStopTimeout)
-//
-//	[2] stop HTTP metrics, background workers & file system
-//	    metricsServer.Stop, cancel(), fileSystem.Stop ─▶ wg.Wait()
-//
-//	[3] close stores & client connections
-//	    close <root_dir>/metadata.db, <root_dir>/nydusd.db, containerd, systemd
-func (s *Server) Stop() {
-	// Notify systemd.
+// Close closes the server's owned resources. It is idempotent and called
+// automatically when Run returns.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		if s.fileSystem != nil {
+			s.fileSystem.Close()
+		}
+
+		if s.snapshotter != nil {
+			if err := s.snapshotter.Close(); err != nil {
+				log.L.WithError(err).Warn("close snapshotter")
+			}
+		}
+
+		if s.store != nil {
+			if err := s.store.Close(); err != nil {
+				log.L.WithError(err).Warn("close store")
+			}
+		}
+
+		if s.resolver != nil {
+			if err := s.resolver.Close(); err != nil {
+				log.L.WithError(err).Warn("close preheat resolver")
+			}
+		}
+
+		if s.metricsServer != nil {
+			s.metricsServer.Close()
+		}
+
+		if s.systemd != nil {
+			s.systemd.Close()
+		}
+	})
+}
+
+// stopGRPC notifies systemd and gracefully drains in-flight gRPC calls,
+// falling back to a forced stop after gracefulStopTimeout.
+func (s *Server) stopGRPC() {
 	if _, err := sddaemon.SdNotify(false, sddaemon.SdNotifyStopping); err != nil {
 		log.L.WithError(err).Warn("notify systemd stopping")
 	}
 
-	// Stop the gRPC server. Health checks answer NOT_SERVING while the calls
-	// drain.
+	// Health checks answer NOT_SERVING while in-flight calls drain.
 	s.healthServer.Shutdown()
 	stopped := make(chan struct{})
 	go func() {
@@ -321,36 +374,6 @@ func (s *Server) Stop() {
 		<-stopped
 	}
 	timer.Stop()
-
-	// Stop the metrics server.
-	if s.metricsServer != nil {
-		s.metricsServer.Stop()
-	}
-
-	// Stop the background workers and file system.
-	s.cancel()
-	s.fileSystem.Stop()
-	s.wg.Wait()
-
-	// Stop the snapshotter.
-	if err := s.snapshotter.Close(); err != nil {
-		log.L.WithError(err).Warn("close snapshotter")
-	}
-
-	// Stop the store.
-	if err := s.store.Close(); err != nil {
-		log.L.WithError(err).Warn("close store")
-	}
-
-	// Stop the preheat resolver connection.
-	if s.resolver != nil {
-		if err := s.resolver.Close(); err != nil {
-			log.L.WithError(err).Warn("close preheat resolver")
-		}
-	}
-
-	// Stop the systemd connection.
-	s.systemd.Close()
 }
 
 // newGRPCListener returns the listener of the gRPC server, a socket bound at

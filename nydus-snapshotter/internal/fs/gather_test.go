@@ -24,7 +24,6 @@ import (
 	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	nydusdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd/mocks"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 	systemdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/util/kmutex"
@@ -202,7 +201,6 @@ func TestFileSystem_Gather(t *testing.T) {
 				systemd:  systemdmocks.NewMockSystemd(ctl),
 				store:    s,
 				keychain: keychainmocks.NewMockKeychain(ctl),
-				hosts:    registry.NewHosts(""),
 				driver:   drivermocks.NewMockDriver(ctl),
 				newDaemonClient: func(socket string) nydusd.Client {
 					if socket == mockOtherRecord.SocketPath {

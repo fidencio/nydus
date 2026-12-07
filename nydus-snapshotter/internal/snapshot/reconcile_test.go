@@ -29,13 +29,13 @@ func TestSnapshotter_Run(t *testing.T) {
 		expect func(t *testing.T, ctl *gomock.Controller, fileSystem *mocks.MockFileSystem)
 	}{
 		{
-			name: "release at start and on removal",
+			name: "reconcile at start and on removal",
 			expect: func(t *testing.T, ctl *gomock.Controller, fileSystem *mocks.MockFileSystem) {
 				assert := assert.New(t)
-				released := make(chan struct{})
-				fileSystem.EXPECT().ReconcileDaemons(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ nydusfs.UsedFunc) error {
+				reconciled := make(chan struct{})
+				fileSystem.EXPECT().ReconcileDaemons(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ nydusfs.ListUsedImagesFunc) error {
 					select {
-					case released <- struct{}{}:
+					case reconciled <- struct{}{}:
 					case <-ctx.Done():
 					}
 					return nil
@@ -54,18 +54,18 @@ func TestSnapshotter_Run(t *testing.T) {
 					close(done)
 				}()
 
-				<-released
+				<-reconciled
 				_, err = sn.Prepare(t.Context(), "container", "")
 				assert.NoError(err)
 				assert.NoError(sn.Remove(t.Context(), "container"))
-				<-released
+				<-reconciled
 
 				cancel()
 				<-done
 			},
 		},
 		{
-			name: "release on every tick, past a pass that failed",
+			name: "reconcile on every tick, past a pass that failed",
 			expect: func(t *testing.T, ctl *gomock.Controller, fileSystem *mocks.MockFileSystem) {
 				synctest.Test(t, func(t *testing.T) {
 					assert := assert.New(t)
@@ -83,12 +83,27 @@ func TestSnapshotter_Run(t *testing.T) {
 					ctx, cancel := context.WithCancel(t.Context())
 					go sn.Run(ctx)
 					synctest.Wait()
-					time.Sleep(2 * releaseInterval)
+					time.Sleep(2 * reconcileInterval)
 					synctest.Wait()
 					cancel()
 					synctest.Wait()
 					assert.True(ctl.Satisfied())
 				})
+			},
+		},
+		{
+			name: "return immediately when context is already canceled",
+			expect: func(t *testing.T, ctl *gomock.Controller, fileSystem *mocks.MockFileSystem) {
+				assert := assert.New(t)
+				sn, err := New(t.TempDir(), fileSystem)
+				if !assert.NoError(err) {
+					t.FailNow()
+				}
+				defer func() { assert.NoError(sn.Close()) }()
+
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				sn.Run(ctx)
 			},
 		},
 	}
@@ -102,7 +117,7 @@ func TestSnapshotter_Run(t *testing.T) {
 	}
 }
 
-func TestSnapshotter_usedImages(t *testing.T) {
+func TestSnapshotter_listUsedImages(t *testing.T) {
 	tests := []struct {
 		name   string
 		mock   func(m *mocks.MockFileSystemMockRecorder)
@@ -119,12 +134,12 @@ func TestSnapshotter_usedImages(t *testing.T) {
 				_, err := sn.Prepare(ctx, "container", mockBootstrapSnapshot)
 				assert.NoError(err)
 
-				used, err := sn.usedImages(ctx)
+				used, err := sn.listUsedImages(ctx)
 				assert.NoError(err)
 				assert.Contains(used, mockBootstrapChainID)
 
 				assert.NoError(sn.Remove(ctx, "container"))
-				used, err = sn.usedImages(ctx)
+				used, err = sn.listUsedImages(ctx)
 				assert.NoError(err)
 				assert.NotContains(used, mockBootstrapChainID)
 			},
@@ -151,7 +166,7 @@ func TestSnapshotter_usedImages(t *testing.T) {
 				assert.NoError(err)
 				assert.NoError(sn.Remove(ctx, mockBootstrapSnapshot))
 
-				used, err := sn.usedImages(ctx)
+				used, err := sn.listUsedImages(ctx)
 				assert.NoError(err)
 				assert.Contains(used, mockBootstrapChainID)
 			},

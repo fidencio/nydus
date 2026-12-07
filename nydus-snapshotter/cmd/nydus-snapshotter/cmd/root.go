@@ -99,18 +99,5 @@ func runNydusSnapshotter(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- srv.Serve()
-	}()
-
-	select {
-	case err := <-errCh:
-		srv.Stop()
-		return err
-	case <-ctx.Done():
-		log.G(ctx).Info("stopping nydus-snapshotter")
-		srv.Stop()
-		return <-errCh
-	}
+	return srv.Run(ctx)
 }

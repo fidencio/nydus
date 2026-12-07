@@ -27,7 +27,6 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	nydusdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd/mocks"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 	storemocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store/mocks"
 	systemdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd/mocks"
@@ -449,7 +448,7 @@ func TestCredentialSyncer_enqueue(t *testing.T) {
 	}
 }
 
-func TestFileSystem_Serve(t *testing.T) {
+func TestFileSystem_Run(t *testing.T) {
 	keychainStarted := make(chan struct{})
 	tests := []struct {
 		name       string
@@ -542,31 +541,29 @@ func TestFileSystem_Serve(t *testing.T) {
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 
-			ctx, cancel := context.WithCancel(t.Context())
 			f := &fileSystem{
 				systemd:         systemdmocks.NewMockSystemd(ctl),
 				store:           s,
 				keychain:        keychain,
-				hosts:           registry.NewHosts(""),
 				driver:          drivermocks.NewMockDriver(ctl),
 				newDaemonClient: func(string) nydusd.Client { return client },
 				daemonLocker:    kmutex.New(),
-				ctx:             ctx,
-				cancel:          cancel,
 			}
 			f.cfg.Store(cfg)
 			f.preheater = newPreheater(f, cfg.Preheat.MaxConcurrentImages)
+			t.Cleanup(f.Close)
 
 			record := *mockRecord
 			assert.NoError(t, f.store.PutDaemon(&record))
+			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				f.Serve()
+				f.Run(ctx)
 			}()
 
 			tc.expect(t, pushed)
-			f.Stop()
+			cancel()
 			<-done
 			ctl.Finish()
 		})
