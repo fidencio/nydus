@@ -168,29 +168,33 @@ func (i *Installer) Run(ctx context.Context) error {
 	// once the secrets are listed.
 	if i.cfg.Installer.NodeLabel.Enable {
 		i.waitForNydusSnapshotter(ctx)
-		if err := i.syncNodeLabel(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		if err := i.syncNodeLabel(ctx); err != nil && ctx.Err() == nil {
 			log.G(ctx).WithError(err).Error("sync node label")
 		}
 	}
 
 	log.G(ctx).Info("installed, keeping the config and the credentials in sync")
-	tick := time.NewTicker(i.cfg.Installer.SyncInterval)
-	defer tick.Stop()
+	ticker := time.NewTicker(i.cfg.Installer.SyncInterval)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-tick.C:
+		case <-ticker.C:
 			if i.cfg.Keychain.KubeSecret.Enable {
-				if err := i.syncKubeconfig(ctx); err != nil {
+				if err := i.syncKubeconfig(ctx); err != nil && ctx.Err() == nil {
 					log.G(ctx).WithError(err).Error("sync kubernetes credentials")
 				}
 			}
 
-			if err := i.syncConfig(ctx); err != nil {
+			if err := i.syncConfig(ctx); err != nil && ctx.Err() == nil {
 				log.G(ctx).WithError(err).Error("sync config")
 			}
 
 			if i.cfg.Installer.NodeLabel.Enable {
-				if err := i.syncNodeLabel(ctx); err != nil {
+				if err := i.syncNodeLabel(ctx); err != nil && ctx.Err() == nil {
 					log.G(ctx).WithError(err).Error("sync node label")
 				}
 			}

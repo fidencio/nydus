@@ -93,8 +93,8 @@ func TestUnit_properties(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			properties := make(map[string]any)
-			for _, p := range tc.unit.properties() {
-				properties[p.Name] = p.Value.Value()
+			for _, property := range tc.unit.properties() {
+				properties[property.Name] = property.Value.Value()
 			}
 
 			tc.expect(t, properties)
@@ -154,8 +154,8 @@ func TestResources_properties(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			properties := make(map[string]any)
-			for _, p := range tc.resources.properties() {
-				properties[p.Name] = p.Value.Value()
+			for _, property := range tc.resources.properties() {
+				properties[property.Name] = property.Value.Value()
 			}
 
 			tc.expect(t, properties)

@@ -29,7 +29,7 @@ func TestSnapshotter_Run(t *testing.T) {
 		expect func(t *testing.T, ctl *gomock.Controller, fileSystem *mocks.MockFileSystem)
 	}{
 		{
-			name: "reconcile at start and on removal",
+			name: "reconcile at start and on cleanup",
 			expect: func(t *testing.T, ctl *gomock.Controller, fileSystem *mocks.MockFileSystem) {
 				assert := assert.New(t)
 				reconciled := make(chan struct{})
@@ -58,6 +58,7 @@ func TestSnapshotter_Run(t *testing.T) {
 				_, err = sn.Prepare(t.Context(), "container", "")
 				assert.NoError(err)
 				assert.NoError(sn.Remove(t.Context(), "container"))
+				assert.NoError(sn.Cleanup(t.Context()))
 				<-reconciled
 
 				cancel()

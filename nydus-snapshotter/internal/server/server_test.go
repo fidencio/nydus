@@ -142,7 +142,7 @@ func TestNew(t *testing.T) {
 	}
 }
 
-func TestServer_Run(t *testing.T) {
+func TestServer_Serve(t *testing.T) {
 	tests := []struct {
 		name   string
 		expect func(t *testing.T, cfg *config.Config, s *Server)
@@ -153,7 +153,7 @@ func TestServer_Run(t *testing.T) {
 				assert := assert.New(t)
 				runCtx, cancelRun := context.WithCancel(t.Context())
 				served := make(chan error, 1)
-				go func() { served <- s.Run(runCtx) }()
+				go func() { served <- s.Serve(runCtx) }()
 				conn, err := grpc.NewClient("unix://"+cfg.GRPC.Addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 				assert.NoError(err)
 				defer conn.Close()
@@ -187,7 +187,7 @@ func TestServer_Run(t *testing.T) {
 				assert.NoError(err)
 				defer listener.Close()
 
-				assert.ErrorContains(s.Run(t.Context()), "is served by another process")
+				assert.ErrorContains(s.Serve(t.Context()), "is served by another process")
 				assert.FileExists(cfg.GRPC.Addr)
 				reopened, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
 				assert.NoError(err)
@@ -200,7 +200,7 @@ func TestServer_Run(t *testing.T) {
 				assert := assert.New(t)
 				ctx, cancel := context.WithCancel(t.Context())
 				cancel()
-				assert.NoError(s.Run(ctx))
+				assert.NoError(s.Serve(ctx))
 				_, err := os.Stat(cfg.GRPC.Addr)
 				assert.ErrorIs(err, os.ErrNotExist)
 			},

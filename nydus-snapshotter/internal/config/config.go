@@ -30,6 +30,11 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
+const (
+	// watchInterval is how often Watch polls the config file for changes.
+	watchInterval = 10 * time.Second
+)
+
 // Config is the snapshotter config.
 type Config struct {
 	// path is the file the config was loaded from, which Reload reads again.
@@ -572,7 +577,10 @@ func (c *Config) Reload() (cfg *Config, changed, restartOnly bool, err error) {
 // apply is logged and not passed again. Polling survives the symlink swap of a
 // ConfigMap update, which fsnotify watches miss.
 func (c *Config) Watch(ctx context.Context, onChange func(context.Context, *Config) error) {
-	const watchInterval = 10 * time.Second
+	if c.path == "" {
+		return
+	}
+
 	ticker := time.NewTicker(watchInterval)
 	defer ticker.Stop()
 

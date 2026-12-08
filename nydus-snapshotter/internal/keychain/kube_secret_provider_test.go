@@ -405,8 +405,8 @@ func TestNewKubeSecretProvider(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			client := fake.NewClientset()
-			for _, s := range tc.objects() {
-				_, err := client.CoreV1().Secrets(s.Namespace).Create(t.Context(), s, metav1.CreateOptions{})
+			for _, secret := range tc.objects() {
+				_, err := client.CoreV1().Secrets(secret.Namespace).Create(t.Context(), secret, metav1.CreateOptions{})
 				assert.NoError(t, err)
 			}
 

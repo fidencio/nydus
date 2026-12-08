@@ -60,7 +60,7 @@ const (
 // Daemon is the record of a daemon serving one image, keyed by its
 // bootstrap chain ID.
 type Daemon struct {
-	// ChainID is the chain ID of the image's bootstrap layer.
+	// ChainID is the chain ID of the image's Nydus Bootstrap Layer.
 	ChainID string `json:"chain_id"`
 
 	// State is the lifecycle state of the daemon.
@@ -167,7 +167,44 @@ type Store interface {
 	Close() error
 }
 
-// store is a bbolt backed Store.
+// store is a bbolt-backed Store at <root_dir>/nydusd.db (separate from
+// <root_dir>/metadata.db, which holds snapshots via containerd's
+// storage.MetaStore, and from containerd's own meta.db).
+//
+// Compatible field additions stay under v1/ and bump dbVersion so a rolled-back
+// binary can still read JSON values; incompatible layout changes move to a new
+// root bucket (v2/).
+//
+// # Schema
+//
+//	<root_dir>/nydusd.db (bbolt, 0600)
+//	└── v1/                                    bucketKeyV1 (schema root)
+//	    ├── version : <ascii int>              bucketKeyDBVersion (dbVersion = 1)
+//	    ├── daemons/                           bucketKeyDaemons (1 entry per image)
+//	    │   └── <chainID> : <json Daemon>      key = "sha256:<hex>"
+//	    │       ├── chain_id       string      Nydus Bootstrap Layer chain ID
+//	    │       ├── state          string      "starting" | "running"
+//	    │       ├── driver         string      mount driver (e.g. "fuse")
+//	    │       ├── image_ref      string      normalized image reference
+//	    │       ├── bootstrap_path string      <root_dir>/nydusd/<id>/image.boot
+//	    │       ├── blobs          []string    referenced blob IDs (hex sha256)
+//	    │       ├── mountpoint     string      <root_dir>/nydusd/<id>/mnt
+//	    │       ├── socket_path    string      <runtime_dir>/nydusd/<id>.sock
+//	    │       ├── unit           string      nydusd-<id>.service
+//	    │       ├── version        string      nydusd version (empty while starting)
+//	    │       ├── capabilities   []string    optional daemon API capabilities
+//	    │       ├── failed_at      RFC3339     unexpected exit time (zero if ok)
+//	    │       ├── created_at     RFC3339     daemon creation time
+//	    │       └── updated_at     RFC3339     last PutDaemon time
+//	    └── blobs/                             bucketKeyBlobs (1 entry per blob)
+//	        └── <blobID> : <json Blob>         key = "<hex sha256>"
+//	            ├── id             string      blob ID (hex sha256)
+//	            ├── content_length uint64      uncompressed bytes (0 until preheat)
+//	            ├── usage_count    uint64      daemon starts referencing this blob
+//	            ├── preheated_at   RFC3339     last full preheat time
+//	            ├── failed_at      RFC3339     last failed preheat time
+//	            ├── created_at     RFC3339     first recorded time (set by UpdateBlobs)
+//	            └── updated_at     RFC3339     last use (daemon start/stop or preheat)
 type store struct {
 	// db is the bbolt database.
 	db *bolt.DB

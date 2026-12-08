@@ -192,7 +192,7 @@ const (
 	CacheBlobDataSuffix = ".blob.data"
 
 	// CacheBlobMetaSuffix names a blob's chunk table, in the cache and in the
-	// image dir of a bootstrap layer.
+	// image dir of a Nydus Bootstrap Layer.
 	CacheBlobMetaSuffix = ".blob.meta"
 
 	// CacheGroupMapSuffix names a blob's chunk group bitmap in the cache.

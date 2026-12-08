@@ -56,7 +56,7 @@ var (
 	mockStatRequest = &nydussnapshotterv1.StatImageRequest{Image: mockImageRef}
 )
 
-func TestService_PreheatImage(t *testing.T) {
+func TestServer_PreheatImage(t *testing.T) {
 	tests := []struct {
 		name   string
 		req    *nydussnapshotterv1.PreheatImageRequest
@@ -213,13 +213,13 @@ func TestService_PreheatImage(t *testing.T) {
 			fileSystem := fsmocks.NewMockFileSystem(ctl)
 			tc.mock(resolver.EXPECT(), fileSystem.EXPECT())
 
-			_, err := NewService(resolver, fileSystem).PreheatImage(t.Context(), tc.req)
+			_, err := NewServer(resolver, fileSystem).PreheatImage(t.Context(), tc.req)
 			tc.expect(t, err)
 		})
 	}
 }
 
-func TestService_StatImage(t *testing.T) {
+func TestServer_StatImage(t *testing.T) {
 	tests := []struct {
 		name   string
 		req    *nydussnapshotterv1.StatImageRequest
@@ -352,7 +352,7 @@ func TestService_StatImage(t *testing.T) {
 			fileSystem := fsmocks.NewMockFileSystem(ctl)
 			tc.mock(resolver.EXPECT(), fileSystem.EXPECT())
 
-			resp, err := NewService(resolver, fileSystem).StatImage(t.Context(), tc.req)
+			resp, err := NewServer(resolver, fileSystem).StatImage(t.Context(), tc.req)
 			tc.expect(t, resp, err)
 		})
 	}

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,6 +26,18 @@ const (
 
 // blobSuffixes are the cache files of one blob.
 var blobSuffixes = []string{config.CacheBlobDataSuffix, config.CacheBlobMetaSuffix, config.CacheGroupMapSuffix, config.CachePrefetchLockSuffix}
+
+// blobIDFromFilename returns the ID of the blob a cache filename belongs to,
+// false for a file of no blob.
+func blobIDFromFilename(filename string) (string, bool) {
+	for _, suffix := range blobSuffixes {
+		if id, ok := strings.CutSuffix(filename, suffix); ok && id != "" {
+			return id, true
+		}
+	}
+
+	return "", false
+}
 
 // blob is one blob's cache files.
 type blob struct {
@@ -47,7 +60,7 @@ type blob struct {
 
 // addFile adds a cache file to the blob. Its allocated blocks count, since data
 // files are sparse; a file linked elsewhere, a blob meta shared with its
-// bootstrap layer, frees nothing.
+// Nydus Bootstrap Layer, frees nothing.
 func (b *blob) addFile(path string, info os.FileInfo) {
 	b.files = append(b.files, path)
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {

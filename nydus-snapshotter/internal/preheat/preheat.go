@@ -29,13 +29,52 @@ const (
 	defaultNamespace = "k8s.io"
 )
 
-// Service is the NydusSnapshotter gRPC service, served on the snapshotter's
+// Server is the NydusSnapshotter gRPC server, served on the snapshotter's
 // socket next to containerd's snapshots service, refer to the Preheat section
 // of docs/snapshotter.md.
 //
-//	PreheatImage ─▶ resolve the image ─▶ start ─▶ nydus preheat downloads
-//	StatImage    ─▶ resolve the image ─▶ state of its preheat and of its blobs
-type Service struct {
+// # Prerequisite
+//
+// containerd must have pulled the image with this snapshotter:
+//
+//	ctr -n k8s.io images pull --snapshotter nydus <ref>
+//	nerdctl --snapshotter nydus pull <ref>
+//	crictl pull <ref>          (or kubelet), with nydus as the CRI snapshotter
+//
+// Only the manifest, the config and the Nydus Bootstrap Layer land on the
+// node; the Nydus Data Layers are skipped (Prepare returns ErrAlreadyExists)
+// and are what the preheat downloads. An image pulled with another snapshotter
+// resolves to FailedPrecondition.
+//
+//	containerd image store     <ref> ─▶ manifest digest      (else NotFound)
+//	containerd content store   manifest + config (diff IDs)
+//	<root_dir>/snapshots/<id>/fs/image/
+//	├── image.boot             committed Nydus Bootstrap Layer (else FailedPrecondition)
+//	└── <blob>.blob.meta       chunk group table of each Nydus Data Layer blob
+//
+// # Flow
+//
+//	[1] pull (before any preheat, no auth here)
+//	    pull --snapshotter nydus ─▶ manifest, config, bootstrap on the node
+//
+//	[2] PreheatImage(image, namespace, basic_auth | bearer_token)
+//	    req.Validate()             auth is required, used by this preheat only
+//	    resolver.Resolve           local reads only, over containerd's socket
+//	      GetImage ─▶ RootFS (diff IDs) ─▶ chain IDs ─▶ FindNydusImage
+//	      ─▶ *fs.Image{ChainID, SnapshotFSDir}
+//	    fileSystem.PreheatImage(image, credential)
+//	      link <blob>.blob.meta ─▶ <cache_dir>/<blob>.blob.meta
+//	      credential.apply ─▶ <runtime_dir>/preheat/<id>/config.yaml (tmpfs)
+//	      start nydusd-preheat-<id>.service
+//	        registry ─▶ every chunk group ─▶ <cache_dir>/<blob>.blob.data
+//
+//	[3] StatImage(image) ─▶ resolve ─▶ StatPreheat(chainID)
+//	    <runtime_dir>/preheat/<id>/state.json ─▶ live blob progress
+//
+//	[4] container start
+//	    nydusd-<id>.service reads <cache_dir>/<blob>.blob.data, a hit never
+//	    reaches the registry
+type Server struct {
 	// UnimplementedNydusSnapshotterServer answers an RPC a newer API adds
 	// with Unimplemented.
 	nydussnapshotterv1.UnimplementedNydusSnapshotterServer
@@ -47,15 +86,15 @@ type Service struct {
 	fileSystem fs.FileSystem
 }
 
-// NewService returns the NydusSnapshotter gRPC service.
-func NewService(resolver Resolver, fileSystem fs.FileSystem) *Service {
-	return &Service{resolver: resolver, fileSystem: fileSystem}
+// NewServer returns the NydusSnapshotter gRPC server.
+func NewServer(resolver Resolver, fileSystem fs.FileSystem) *Server {
+	return &Server{resolver: resolver, fileSystem: fileSystem}
 }
 
 // PreheatImage resolves an image containerd has pulled and starts its
 // preheat. The credential of the request is used by this preheat only; no
 // error names it.
-func (s *Service) PreheatImage(ctx context.Context, req *nydussnapshotterv1.PreheatImageRequest) (*emptypb.Empty, error) {
+func (s *Server) PreheatImage(ctx context.Context, req *nydussnapshotterv1.PreheatImageRequest) (*emptypb.Empty, error) {
 	if err := req.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -85,7 +124,7 @@ func (s *Service) PreheatImage(ctx context.Context, req *nydussnapshotterv1.Preh
 
 // StatImage resolves an image containerd has pulled and returns the state
 // of its preheat and of every blob of the image.
-func (s *Service) StatImage(ctx context.Context, req *nydussnapshotterv1.StatImageRequest) (*nydussnapshotterv1.StatImageResponse, error) {
+func (s *Server) StatImage(ctx context.Context, req *nydussnapshotterv1.StatImageRequest) (*nydussnapshotterv1.StatImageResponse, error) {
 	if err := req.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -100,11 +139,6 @@ func (s *Service) StatImage(ctx context.Context, req *nydussnapshotterv1.StatIma
 		return nil, errgrpc.ToGRPC(err)
 	}
 
-	return s.statImageResponse(preheat), nil
-}
-
-// statImageResponse returns a preheat as the response of StatImage.
-func (s *Service) statImageResponse(preheat *fs.Preheat) *nydussnapshotterv1.StatImageResponse {
 	resp := &nydussnapshotterv1.StatImageResponse{
 		State:     nydussnapshotterv1.ImageState_PENDING,
 		CreatedAt: timestamppb.New(preheat.CreatedAt),
@@ -133,5 +167,5 @@ func (s *Service) statImageResponse(preheat *fs.Preheat) *nydussnapshotterv1.Sta
 		resp.Description = &preheat.Description
 	}
 
-	return resp
+	return resp, nil
 }

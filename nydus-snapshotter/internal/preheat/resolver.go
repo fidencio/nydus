@@ -26,7 +26,7 @@ import (
 // Resolver resolves the image a preheat names.
 type Resolver interface {
 	// Resolve returns the nydus image of a reference containerd has pulled
-	// into a namespace: its normalized reference and the bootstrap layer
+	// into a namespace: its normalized reference and the Nydus Bootstrap Layer
 	// this snapshotter unpacked.
 	Resolve(ctx context.Context, namespace, ref string) (*fs.Image, error)
 
@@ -35,7 +35,7 @@ type Resolver interface {
 }
 
 // resolver asks containerd for the layers of an image and the snapshotter for
-// the bootstrap layer among them.
+// the Nydus Bootstrap Layer among them.
 //
 //	reference ─▶ image ─▶ diff IDs ─▶ chain IDs ─▶ bootstrap snapshot
 //	      containerd                             snapshotter
@@ -43,7 +43,7 @@ type resolver struct {
 	// addr is containerd's socket.
 	addr string
 
-	// snapshotter finds the bootstrap layer.
+	// snapshotter finds the Nydus Bootstrap Layer.
 	snapshotter snapshot.Snapshotter
 
 	// mu guards client.
@@ -59,7 +59,7 @@ func NewResolver(addr string, snapshotter snapshot.Snapshotter) Resolver {
 }
 
 // Resolve returns the nydus image of a reference containerd has pulled into
-// a namespace: its normalized reference and the bootstrap layer this
+// a namespace: its normalized reference and the Nydus Bootstrap Layer this
 // snapshotter unpacked.
 //
 //	[1] parse image reference & connect to containerd

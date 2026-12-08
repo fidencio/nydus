@@ -89,7 +89,7 @@ func (f *fileSystem) limitSlice(ctx context.Context, cfg *config.Config) (bool, 
 // Memory uses memory.high only: a memory.max hit is an OOM kill, and FUSE
 // cannot recover.
 func (f *fileSystem) limitDaemons(ctx context.Context, cfg *config.Config) error {
-	daemonStates, err := f.listDaemonStates(ctx, cfg)
+	daemonStates, err := f.listDaemonUnitStates(ctx, cfg)
 	if err != nil {
 		return err
 	}

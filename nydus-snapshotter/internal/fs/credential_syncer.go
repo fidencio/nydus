@@ -109,15 +109,15 @@ func (c *credentialSyncer) enqueue() {
 	// Forget what was synced to daemons torn down since.
 	c.synced.Range(func(key, _ any) bool {
 		chainID := key.(string)
-		if !slices.ContainsFunc(daemons, func(d *store.Daemon) bool { return d.ChainID == chainID }) {
+		if !slices.ContainsFunc(daemons, func(daemon *store.Daemon) bool { return daemon.ChainID == chainID }) {
 			c.synced.Delete(chainID)
 		}
 
 		return true
 	})
 
-	for _, d := range daemons {
-		c.queue.Add(d.ChainID)
+	for _, daemon := range daemons {
+		c.queue.Add(daemon.ChainID)
 	}
 }
 

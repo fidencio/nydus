@@ -332,10 +332,10 @@ container by one GC interval.
    restart does not count the exit again. A daemon gone with a reboot, whose tmpfs runtime dir is gone
    too, is not counted. The pass also sets `nydus_snapshotter_running_daemons`.
 6. Every teardown pass probes the daemons in use, eight at a time: the mount
-   is in mountinfo and `GET /metrics` answers. A daemon that stops answering
-   is logged once, and once more when it answers again, as kubelet's prober
-   reports a result that changed; `nydus_snapshotter_unresponsive_daemons` holds
-   how many do not answer. Such a daemon may still serve its containers, so it
+   is in mountinfo and `GET /metrics` answers. A daemon that does not answer
+   is logged on every pass, and `nydus_snapshotter_unresponsive_daemons` holds
+   how many do not answer, as Prometheus reports `up` per scrape and leaves
+   deduplication to alerting. Such a daemon may still serve its containers, so it
    is never stopped. A daemon whose whole process is stuck is caught by
    systemd instead: nydus sends `WATCHDOG=1` from a thread of its own, and a
    daemon silent for `nydusd.watchdog_timeout` is killed (`WatchdogUSec`). The
@@ -1200,9 +1200,9 @@ nydus-snapshotter/                  module github.com/dragonflyoss/nydus/nydus-s
 │   └── cmd/{root.go,install.go,uninstall.go}  serve; install (DaemonSet entrypoint); uninstall (post-delete hook)
 ├── internal/
 │   ├── config/                     config.go (Config, New, Parse, Load, Reload, Watch, Validate), nydus.go (NydusConfig, NewNydusConfig, Validate, Save), constants.go; testdata/
-│   ├── snapshot/                   snapshots.Snapshotter on core/snapshots/storage: snapshot.go, mount.go, label.go, blobs.go, image.go, release.go
+│   ├── snapshot/                   snapshots.Snapshotter on core/snapshots/storage: snapshot.go, mount.go, label.go, blobs.go, image.go, reconcile.go
 │   ├── fs/                         FileSystem (fs.go), daemon.go, limits.go, credential_syncer.go, preheat.go, bootstrap.go, gather.go, driver/
-│   ├── preheat/                    NydusSnapshotter gRPC service (service.go), image resolver over containerd (resolver.go)
+│   ├── preheat/                    NydusSnapshotter gRPC server (preheat.go), image resolver over containerd (resolver.go)
 │   ├── systemd/                    Systemd (systemd.go), units and slices (unit.go) over systemd's D-Bus API (dbus.go)
 │   ├── nydusd/                     nydus daemon API client
 │   ├── store/                      bbolt daemons and blobs

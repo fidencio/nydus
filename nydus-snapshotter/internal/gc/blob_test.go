@@ -80,7 +80,7 @@ func TestBlob_addFile(t *testing.T) {
 	}
 }
 
-func TestGC_blobID(t *testing.T) {
+func TestBlobIDFromFilename(t *testing.T) {
 	tests := []struct {
 		name   string
 		file   string
@@ -144,7 +144,7 @@ func TestGC_blobID(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			id, ok := (&gc{}).blobID(tc.file)
+			id, ok := blobIDFromFilename(tc.file)
 			tc.expect(t, id, ok)
 		})
 	}

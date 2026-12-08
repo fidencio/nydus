@@ -118,8 +118,8 @@ func (g *gc) Run(ctx context.Context) {
 		}
 
 		// Bound a round by the interval.
-		roundCtx, cancel := context.WithTimeout(ctx, g.cfg.Interval)
-		if err := g.evict(roundCtx); err != nil && ctx.Err() == nil {
+		evictCtx, cancel := context.WithTimeout(ctx, g.cfg.Interval)
+		if err := g.evict(evictCtx); err != nil && ctx.Err() == nil {
 			log.G(ctx).WithError(err).Error("cache gc")
 		}
 
@@ -217,8 +217,8 @@ func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 	}
 
 	updatedAtByID := make(map[string]time.Time, len(storedBlobs))
-	for _, b := range storedBlobs {
-		updatedAtByID[b.ID] = b.UpdatedAt
+	for _, storedBlob := range storedBlobs {
+		updatedAtByID[storedBlob.ID] = storedBlob.UpdatedAt
 	}
 
 	// Group cache files by blob ID and clean up stale temporary files.
@@ -241,7 +241,7 @@ func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 			continue
 		}
 
-		id, ok := g.blobID(entry.Name())
+		id, ok := blobIDFromFilename(entry.Name())
 		if !ok {
 			continue
 		}
@@ -255,13 +255,13 @@ func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 
 	// Fill each blob's accessTime and sort by ID for deterministic ordering.
 	blobs := make([]*blob, 0, len(blobsByID))
-	for _, b := range blobsByID {
-		b.accessTime = b.modTime
-		if t, ok := updatedAtByID[b.id]; ok {
-			b.accessTime = t
+	for _, blob := range blobsByID {
+		blob.accessTime = blob.modTime
+		if t, ok := updatedAtByID[blob.id]; ok {
+			blob.accessTime = t
 		}
 
-		blobs = append(blobs, b)
+		blobs = append(blobs, blob)
 	}
 
 	slices.SortFunc(blobs, func(a, b *blob) int {
@@ -387,42 +387,41 @@ func (g *gc) evictBatch(ctx context.Context, batch []eviction) ([]string, error)
 			continue
 		}
 
-		if g.evictBlob(ctx, target.blob, target.reason) {
-			evicted = append(evicted, target.blob.id)
+		// A blob whose prefetch lock is held is in use and kept.
+		logger := log.G(ctx).WithFields(log.Fields{"blob": target.blob.id, "reason": target.reason})
+		lockFile, locked, err := target.blob.tryLockPrefetch(g.dir)
+		if err != nil {
+			logger.WithError(err).Warn("lock blob prefetch")
+			continue
 		}
+
+		if !locked {
+			continue
+		}
+
+		var removeErr error
+		for _, file := range target.blob.files {
+			if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+				removeErr = err
+				break
+			}
+		}
+
+		if lockFile != nil {
+			lockFile.Close()
+		}
+
+		if removeErr != nil {
+			logger.WithError(removeErr).Warn("evict blob")
+			continue
+		}
+
+		metrics.CacheEvictedBytesCount.WithLabelValues(target.reason).Add(float64(target.blob.size))
+		logger.WithField("bytes", target.blob.size).Info("evicted blob")
+		evicted = append(evicted, target.blob.id)
 	}
 
 	return evicted, nil
-}
-
-// evictBlob removes a blob's cache files and reports whether it succeeded.
-// A blob whose prefetch lock is held is in use and kept.
-func (g *gc) evictBlob(ctx context.Context, target *blob, reason string) bool {
-	logger := log.G(ctx).WithFields(log.Fields{"blob": target.id, "reason": reason})
-	lockFile, locked, err := target.tryLockPrefetch(g.dir)
-	if err != nil {
-		logger.WithError(err).Warn("lock blob prefetch")
-		return false
-	}
-
-	if !locked {
-		return false
-	}
-
-	if lockFile != nil {
-		defer lockFile.Close()
-	}
-
-	for _, file := range target.files {
-		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
-			logger.WithError(err).Warn("evict blob")
-			return false
-		}
-	}
-
-	metrics.CacheEvictedBytesCount.WithLabelValues(reason).Add(float64(target.size))
-	logger.WithField("bytes", target.size).Info("evicted blob")
-	return true
 }
 
 // diskUsage returns the used and total bytes the disk thresholds apply to.
@@ -441,16 +440,4 @@ func (g *gc) diskUsage(cacheSize uint64) (usedSize, totalSize uint64, err error)
 	totalSize = stat.Blocks * uint64(stat.Bsize)
 	usedSize = totalSize - min(totalSize, stat.Bavail*uint64(stat.Bsize))
 	return usedSize, totalSize, nil
-}
-
-// blobID returns the ID of the blob a cache filename belongs to, false for a
-// file of no blob.
-func (g *gc) blobID(filename string) (string, bool) {
-	for _, suffix := range blobSuffixes {
-		if id, ok := strings.CutSuffix(filename, suffix); ok && id != "" {
-			return id, true
-		}
-	}
-
-	return "", false
 }

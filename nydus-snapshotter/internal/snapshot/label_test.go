@@ -16,10 +16,10 @@ import (
 	nydusfs "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
 )
 
-func TestSnapshotKey_isUnpack(t *testing.T) {
+func TestIsUnpackKey(t *testing.T) {
 	tests := []struct {
 		name   string
-		key    snapshotKey
+		key    string
 		expect func(t *testing.T, unpack bool)
 	}{
 		{
@@ -58,7 +58,7 @@ func TestSnapshotKey_isUnpack(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.expect(t, tc.key.isUnpack())
+			tc.expect(t, isUnpackKey(tc.key))
 		})
 	}
 }
@@ -145,7 +145,7 @@ func TestLabels_prefetchScope(t *testing.T) {
 	}
 }
 
-func TestLabels_rootPair(t *testing.T) {
+func TestLabels_rootIDPair(t *testing.T) {
 	tests := []struct {
 		name   string
 		labels labels
@@ -218,7 +218,7 @@ func TestLabels_rootPair(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			uid, gid, ok, err := tc.labels.rootPair()
+			uid, gid, ok, err := tc.labels.rootIDPair()
 			tc.expect(t, uid, gid, ok, err)
 		})
 	}

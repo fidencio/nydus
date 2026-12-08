@@ -21,14 +21,14 @@ const (
 	// private constant of containerd's unpacker before v2.4.
 	labelSnapshotRef = "containerd.io/snapshot.ref"
 
-	// labelNydusBlob marks a nydus data layer, set by nydusify, refer to
+	// labelNydusBlob marks a Nydus Data Layer, set by nydusify, refer to
 	// nydusify/pkg/nydus/constants.go.
 	labelNydusBlob = "containerd.io/snapshot/nydus-blob"
 
-	// labelNydusBootstrap marks the nydus bootstrap layer, set by nydusify.
+	// labelNydusBootstrap marks a Nydus Bootstrap Layer, set by nydusify.
 	labelNydusBootstrap = "containerd.io/snapshot/nydus-bootstrap"
 
-	// labelNydusFSVersion is the nydus format of the bootstrap layer.
+	// labelNydusFSVersion is the nydus format of a Nydus Bootstrap Layer.
 	labelNydusFSVersion = "containerd.io/snapshot/nydus-fs-version"
 
 	// labelNydusPrefetch overrides the daemon's prefetch scope, set at pull.
@@ -38,20 +38,16 @@ const (
 	labelTrue = "true"
 )
 
-// remoteLabels are the labels that make a snapshot a nydus layer. They are
+// remoteLabels are the labels that make a snapshot a Nydus Layer. They are
 // honoured on unpack keys only and dropped from every other key, so neither
-// container labels nor the commit of a container snapshot can forge a nydus
-// layer.
+// container labels nor the commit of a container snapshot can forge a Nydus
+// Layer.
 var remoteLabels = []string{labelNydusBlob, labelNydusBootstrap, labelNydusFSVersion, labelNydusPrefetch}
 
-// snapshotKey is a backend snapshot key. containerd's metadata store prefixes
-// keys with <namespace>/<id>/.
-type snapshotKey string
-
-// isUnpack reports whether containerd's unpacker created the key, see
-// remoteLabels.
-func (k snapshotKey) isUnpack() bool {
-	key := string(k)
+// isUnpackKey reports whether containerd's unpacker created a backend snapshot
+// key, see remoteLabels. containerd's metadata store prefixes keys with
+// <namespace>/<id>/.
+func isUnpackKey(key string) bool {
 	if parts := strings.SplitN(key, "/", 3); len(parts) == 3 {
 		key = parts[2]
 	}
@@ -62,12 +58,12 @@ func (k snapshotKey) isUnpack() bool {
 // labels are the labels of a snapshot.
 type labels map[string]string
 
-// isNydusBlob reports whether the labels mark a nydus data layer.
+// isNydusBlob reports whether the labels mark a Nydus Data Layer.
 func (l labels) isNydusBlob() bool {
 	return l[labelNydusBlob] == labelTrue
 }
 
-// isNydusBootstrap reports whether the labels mark a nydus bootstrap layer.
+// isNydusBootstrap reports whether the labels mark a Nydus Bootstrap Layer.
 func (l labels) isNydusBootstrap() bool {
 	return l[labelNydusBootstrap] == labelTrue
 }
@@ -98,23 +94,42 @@ func (l labels) prefetchScope() (string, error) {
 	}
 }
 
-// rootPair returns the host uid and gid container root maps to under the
+// rootIDPair returns the host uid and gid container root maps to under the
 // uid/gid mapping labels of a user namespace, and whether the labels are set.
 // The format is containerd's, "<container id>:<host id>:<size>" ranges joined
 // by commas.
-func (l labels) rootPair() (uid, gid int, ok bool, err error) {
+func (l labels) rootIDPair() (uid, gid int, ok bool, err error) {
 	uidMap, hasUID := l[snapshots.LabelSnapshotUIDMapping]
 	gidMap, hasGID := l[snapshots.LabelSnapshotGIDMapping]
 	if !hasUID && !hasGID {
 		return 0, 0, false, nil
 	}
 
-	uid, err = idMapping(uidMap).rootID()
+	parse := func(mapping string) (int, error) {
+		if mapping == "" {
+			return 0, nil
+		}
+
+		for entry := range strings.SplitSeq(mapping, ",") {
+			var containerID, hostID, size uint32
+			if _, err := fmt.Sscanf(entry, "%d:%d:%d", &containerID, &hostID, &size); err != nil {
+				return 0, fmt.Errorf("parse id mapping %q: %w", entry, errdefs.ErrInvalidArgument)
+			}
+
+			if containerID == 0 && size > 0 {
+				return int(hostID), nil
+			}
+		}
+
+		return 0, fmt.Errorf("id mapping %q does not map container root: %w", mapping, errdefs.ErrInvalidArgument)
+	}
+
+	uid, err = parse(uidMap)
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("label %s: %w", snapshots.LabelSnapshotUIDMapping, err)
 	}
 
-	gid, err = idMapping(gidMap).rootID()
+	gid, err = parse(gidMap)
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("label %s: %w", snapshots.LabelSnapshotGIDMapping, err)
 	}
@@ -122,44 +137,17 @@ func (l labels) rootPair() (uid, gid int, ok bool, err error) {
 	return uid, gid, true, nil
 }
 
-// idMapping is a uid or gid mapping label value.
-type idMapping string
-
-// rootID returns the host ID container ID 0 maps to; an empty mapping maps 0
-// to itself.
-func (m idMapping) rootID() (int, error) {
-	if m == "" {
-		return 0, nil
-	}
-
-	for entry := range strings.SplitSeq(string(m), ",") {
-		var containerID, hostID, size uint32
-		if _, err := fmt.Sscanf(entry, "%d:%d:%d", &containerID, &hostID, &size); err != nil {
-			return 0, fmt.Errorf("parse id mapping %q: %w", entry, errdefs.ErrInvalidArgument)
-		}
-
-		if containerID == 0 && size > 0 {
-			return int(hostID), nil
-		}
-	}
-
-	return 0, fmt.Errorf("id mapping %q does not map container root: %w", m, errdefs.ErrInvalidArgument)
+// dropIDMap removes the uid/gid mapping labels from a snapshot of an unpack
+// key, which image annotations could otherwise set on containerd 1.6.
+func (l labels) dropIDMap() {
+	delete(l, snapshots.LabelSnapshotUIDMapping)
+	delete(l, snapshots.LabelSnapshotGIDMapping)
 }
 
-// dropIDMapLabels removes the uid/gid mapping labels from a snapshot of an
-// unpack key, which image annotations could otherwise set on containerd 1.6.
-func dropIDMapLabels(info *snapshots.Info) error {
-	delete(info.Labels, snapshots.LabelSnapshotUIDMapping)
-	delete(info.Labels, snapshots.LabelSnapshotGIDMapping)
-	return nil
-}
-
-// dropRemoteLabels removes remoteLabels from a snapshot whose key is not an
-// unpack key.
-func dropRemoteLabels(info *snapshots.Info) error {
+// dropRemote removes remoteLabels from a snapshot whose key is not an unpack
+// key.
+func (l labels) dropRemote() {
 	for _, label := range remoteLabels {
-		delete(info.Labels, label)
+		delete(l, label)
 	}
-
-	return nil
 }

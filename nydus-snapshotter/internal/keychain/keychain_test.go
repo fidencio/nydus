@@ -166,8 +166,8 @@ func TestKeychain_Resolve(t *testing.T) {
 					onCredentialChange: func() {},
 				}
 
-				for _, s := range tc.secrets {
-					provider.onAdd(s)
+				for _, secret := range tc.secrets {
+					provider.onAdd(secret)
 				}
 				k.kubeSecretProvider.Store(provider)
 			}

@@ -7,7 +7,6 @@
 package metrics
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net"
@@ -33,7 +32,7 @@ var mockDaemonFamily = &dto.MetricFamily{
 	},
 }
 
-func TestServer_Run(t *testing.T) {
+func TestServer_Serve(t *testing.T) {
 	tests := []struct {
 		name    string
 		method  string
@@ -98,15 +97,14 @@ func TestServer_Run(t *testing.T) {
 
 			s, err := NewServer("127.0.0.1:0", daemons)
 			assert.NoError(t, err)
-			ctx, cancel := context.WithCancel(t.Context())
 			served := make(chan error, 1)
-			go func() { served <- s.Run(ctx) }()
+			go func() { served <- s.Serve() }()
 
 			req, err := http.NewRequestWithContext(t.Context(), tc.method, "http://"+s.listener.Addr().String()+tc.path, strings.NewReader(""))
 			assert.NoError(t, err)
 			resp, err := http.DefaultClient.Do(req)
 			if !assert.NoError(t, err) {
-				cancel()
+				s.Close()
 				return
 			}
 
@@ -115,7 +113,7 @@ func TestServer_Run(t *testing.T) {
 			assert.NoError(t, resp.Body.Close())
 			tc.expect(t, resp.StatusCode, string(body))
 
-			cancel()
+			s.Close()
 			assert.NoError(t, <-served)
 		})
 	}
@@ -151,7 +149,7 @@ func TestNewServer(t *testing.T) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.NoError(s.listener.Close())
-				assert.ErrorIs(s.Run(t.Context()), net.ErrClosed)
+				assert.ErrorIs(s.Serve(), net.ErrClosed)
 				s.Close()
 			},
 		},

@@ -75,7 +75,7 @@ func TestSnapshotter_Suite(t *testing.T) {
 	})
 }
 
-func TestNew(t *testing.T) {
+func TestSnapshotter_New(t *testing.T) {
 	tests := []struct {
 		name    string
 		prepare func(t *testing.T, root string)

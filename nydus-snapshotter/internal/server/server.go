@@ -4,44 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Package server wires the snapshotter together and serves it to containerd
-// over gRPC as a proxy plugin. On-disk layout, refer to the Paths section of
-// docs/snapshotter.md:
-//
-//	/etc/nydus-snapshotter/
-//	├── config.yaml                                    snapshotter config
-//	└── certs.d/<host>/hosts.toml                      registry TLS and scheme (default registry.config_path)
-//
-//	/opt/nydus-snapshotter/
-//	└── versions/<version>/nydus                       daemon binaries, linked from nydusd.binary
-//
-//	/run/nydus-snapshotter/                            runtime_dir (tmpfs)
-//	├── nydus-snapshotter.sock                         gRPC socket (Snapshots, NydusSnapshotter, Health)
-//	├── restart-required                               restart marker written by installer
-//	├── kubernetes/{kubeconfig,token,ca.crt}           API access for kube_secret
-//	├── nydusd/
-//	│   ├── <chainID>.sock                             daemon API socket
-//	│   └── <chainID>/config.yaml                      rendered daemon config (holds credential)
-//	└── preheat/
-//	    └── <chainID>/{config.yaml,state.json}         rendered preheat config and progress, removed on exit
-//
-//	/var/lib/nydus-snapshotter/                        root_dir (persistent)
-//	├── metadata.db                                    snapshot metastore (bbolt)
-//	├── nydusd.db                                      daemons and blobs store (bbolt)
-//	├── snapshots/<id>/
-//	│   ├── work/                                      overlayfs work dir
-//	│   └── fs/                                        overlayfs upper dir; for a bootstrap layer:
-//	│       └── image/                                 BootstrapLayer.snapshotImageDir
-//	│           ├── image.boot                         EROFS bootstrap ─▶ linked to nydusd/<chainID>/image.boot
-//	│           └── <blob>.blob.meta                   blob meta       ─▶ linked to cache/<blob>.blob.meta
-//	├── nydusd/<chainID>/
-//	│   ├── image.boot                                 linked bootstrap
-//	│   └── mnt/                                       FUSE mountpoint
-//	└── cache/                                         shared blob cache (default nydusd.config.storage.dir)
-//	    ├── <blob>.blob.meta                           seeded from bootstrap layer or fetched on demand
-//	    ├── <blob>.blob.data                           blob data fetched on demand or by preheat
-//	    ├── <blob>.group.map                           chunk group map
-//	    └── <blob>.prefetch.lock                       prefetch lock
 package server
 
 import (
@@ -76,6 +38,9 @@ import (
 )
 
 const (
+	// storeFileName is the bbolt database of daemons and blobs under rootDir.
+	storeFileName = "nydusd.db"
+
 	// gracefulStopTimeout is how long in-flight gRPC calls may finish on
 	// stop before they are cancelled. Stop still waits for their handlers to
 	// return, so no handler runs once the stores close.
@@ -89,13 +54,72 @@ const (
 	credentialSyncPollInterval = 100 * time.Millisecond
 )
 
-// Server is the snapshotter server.
+// Server wires the snapshotter together and serves it to containerd over gRPC
+// as a proxy plugin.
+//
+// # Services
+//
+// Serve runs the following long-running servers and background loops until ctx
+// is done:
+//
+//	grpcServer.Serve        unix socket <grpc.addr> (default /run/nydus-snapshotter/nydus-snapshotter.sock)
+//	                        ├─ Snapshots         containerd snapshotter proxy plugin API
+//	                        ├─ NydusSnapshotter  image preheat API (PreheatImage, StatImage)
+//	                        └─ Health            gRPC health check (NOT_SERVING ─▶ SERVING once credentials sync)
+//	metricsServer.Serve     HTTP <metrics.addr> (optional); serves Prometheus /metrics (snapshotter + live daemons)
+//	snapshotter.Run         reconciles nydusd daemons (stop unused, clean exited, probe running, retry cgroup limits)
+//	                        triggered at start, on every Cleanup, and every 1m
+//	gc.Run                  evicts orphan, TTL-expired, and LRU blobs from cache/ on gc.interval
+//	fileSystem.Run          watches K8s Secrets (keychain.Run) and pushes updated credentials to running daemons
+//	                        (active only when keychain.kube_secret.enable is true)
+//	cfg.Watch               polls config.yaml every 10s (survives ConfigMap symlink swaps) and hot-reloads
+//	                        cgroup and nydusd.config via fileSystem.ReloadConfig
+//	waitForCredentialSync   polls keychain.Synced() every 100ms, then flips gRPC health status to SERVING
+//
+// # On-Disk Layout
+//
+// Refer to the Paths section of docs/snapshotter.md:
+//
+//	/etc/nydus-snapshotter/
+//	├── config.yaml                                    snapshotter config
+//	└── certs.d/<host>/hosts.toml                      registry TLS and scheme (default registry.config_path)
+//
+//	/opt/nydus-snapshotter/
+//	└── versions/<version>/nydus                       daemon binaries, linked from nydusd.binary
+//
+//	/run/nydus-snapshotter/                            runtime_dir (tmpfs)
+//	├── nydus-snapshotter.sock                         gRPC socket (Snapshots, NydusSnapshotter, Health)
+//	├── restart-required                               restart marker written by installer
+//	├── kubernetes/{kubeconfig,token,ca.crt}           API access for kube_secret
+//	├── nydusd/
+//	│   ├── <chainID>.sock                             daemon API socket
+//	│   └── <chainID>/config.yaml                      rendered daemon config (holds credential)
+//	└── preheat/
+//	    └── <chainID>/{config.yaml,state.json}         rendered preheat config and progress, removed on exit
+//
+//	/var/lib/nydus-snapshotter/                        root_dir (persistent)
+//	├── metadata.db                                    snapshot metastore (bbolt)
+//	├── nydusd.db                                      daemons and blobs store (bbolt)
+//	├── snapshots/<id>/
+//	│   ├── work/                                      overlayfs work dir
+//	│   └── fs/                                        overlayfs upper dir; for a Nydus Bootstrap Layer:
+//	│       └── image/                                 BootstrapLayer.snapshotImageDir
+//	│           ├── image.boot                         EROFS bootstrap ─▶ linked to nydusd/<chainID>/image.boot
+//	│           └── <blob>.blob.meta                   blob meta       ─▶ linked to cache/<blob>.blob.meta
+//	├── nydusd/<chainID>/
+//	│   ├── image.boot                                 linked bootstrap
+//	│   └── mnt/                                       FUSE mountpoint
+//	└── cache/                                         shared blob cache (default nydusd.config.storage.dir)
+//	    ├── <blob>.blob.meta                           seeded from Nydus Bootstrap Layer or fetched on demand
+//	    ├── <blob>.blob.data                           blob data fetched on demand or by preheat
+//	    ├── <blob>.group.map                           chunk group map
+//	    └── <blob>.prefetch.lock                       prefetch lock
 type Server struct {
 	// cfg is the config the server started with. A reloaded config reaches
 	// the file system only.
 	cfg *config.Config
 
-	// store persists daemons.
+	// store persists daemons and blobs.
 	store store.Store
 
 	// systemd manages daemon units.
@@ -129,12 +153,9 @@ type Server struct {
 
 	// metricsServer serves /metrics; nil when disabled.
 	metricsServer *metrics.Server
-
-	// closeOnce ensures Close releases owned resources at most once.
-	closeOnce sync.Once
 }
 
-// New creates a new snapshotter server. Nothing runs until Run.
+// New creates a new snapshotter server. Nothing runs until Serve.
 //
 //	[1] create persistent & runtime root dirs (0700)
 //	    mkdir -p  <root_dir>, <runtime_dir>
@@ -146,7 +167,7 @@ type Server struct {
 //
 //	[3] prepare HTTP metrics & gRPC servers (health starts NOT_SERVING)
 //	    RegisterSnapshotsServer, RegisterNydusSnapshotterServer, RegisterHealthServer
-func New(ctx context.Context, cfg *config.Config) (srv *Server, err error) {
+func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	// Initialize the root and runtime directories.
 	for _, dir := range []string{cfg.RootDir, cfg.RuntimeDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -154,93 +175,96 @@ func New(ctx context.Context, cfg *config.Config) (srv *Server, err error) {
 		}
 	}
 
-	server := &Server{
+	s := &Server{
 		cfg:     cfg,
 		systemd: systemd.New(),
 	}
-	defer func() {
-		if err != nil {
-			server.Close()
-		}
-	}()
 
 	// Initialize the store.
-	s, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
+	daemonStore, err := store.New(filepath.Join(cfg.RootDir, storeFileName))
 	if err != nil {
+		s.Close()
 		return nil, err
 	}
-	server.store = s
+	s.store = daemonStore
 
 	// Initialize the keychain.
-	server.keychain = keychain.New(cfg)
+	s.keychain = keychain.New(cfg)
 
 	// Initialize the GC and the file system, which need each other: the GC
 	// asks for the blobs of running daemons, a starting daemon holds the
 	// GC's start lock.
-	server.gc = gc.New(cfg, server.store,
-		func(ctx context.Context) (map[string]struct{}, error) { return server.fileSystem.ListRunningBlobs(ctx) },
+	s.gc = gc.New(
+		cfg,
+		s.store,
 		func(ctx context.Context) (map[string]struct{}, error) {
-			return server.snapshotter.ListCommittedBlobs(ctx)
+			return s.fileSystem.ListRunningBlobs(ctx)
+		},
+		func(ctx context.Context) (map[string]struct{}, error) {
+			return s.snapshotter.ListCommittedBlobs(ctx)
 		},
 	)
 
-	fileSystem, err := fs.New(ctx, cfg, server.systemd, server.store, server.keychain, server.gc.DaemonStartLock())
+	fileSystem, err := fs.New(ctx, cfg, s.systemd, s.store, s.keychain, s.gc.DaemonStartLock())
 	if err != nil {
+		s.Close()
 		return nil, fmt.Errorf("init nydus file system: %w", err)
 	}
-	server.fileSystem = fileSystem
+	s.fileSystem = fileSystem
 
 	// Initialize the snapshotter.
-	snap, err := snapshot.New(cfg.RootDir, server.fileSystem)
+	snap, err := snapshot.New(cfg.RootDir, s.fileSystem)
 	if err != nil {
+		s.Close()
 		return nil, fmt.Errorf("init snapshotter: %w", err)
 	}
-	server.snapshotter = snap
+	s.snapshotter = snap
 
 	// Initialize the metrics server if metrics is enabled.
 	if cfg.Metrics.Addr != "" {
-		metricsServer, err := metrics.NewServer(cfg.Metrics.Addr, server.fileSystem)
+		metricsServer, err := metrics.NewServer(cfg.Metrics.Addr, s.fileSystem)
 		if err != nil {
+			s.Close()
 			return nil, err
 		}
-		server.metricsServer = metricsServer
+		s.metricsServer = metricsServer
 	}
 
 	// Initialize the health server, which answers NOT_SERVING until the
 	// registry credentials are synced.
-	server.healthServer = health.NewServer()
-	server.healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+	s.healthServer = health.NewServer()
+	s.healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
 
 	// Initialize the gRPC server. It matches containerd's proxy client
 	// limits, and lets Stop wait for in-flight handlers before the stores
 	// close. The preheat and health services share its socket.
-	server.grpcServer = grpc.NewServer(
+	s.grpcServer = grpc.NewServer(
 		grpc.MaxRecvMsgSize(defaults.DefaultMaxRecvMsgSize),
 		grpc.MaxSendMsgSize(defaults.DefaultMaxSendMsgSize),
 		grpc.WaitForHandlers(true),
 	)
-	snapshotsapi.RegisterSnapshotsServer(server.grpcServer, snapshotservice.FromSnapshotter(server.snapshotter))
-	server.resolver = preheat.NewResolver(cfg.Containerd.Addr, server.snapshotter)
-	nydussnapshotterv1.RegisterNydusSnapshotterServer(server.grpcServer, preheat.NewService(server.resolver, server.fileSystem))
-	grpc_health_v1.RegisterHealthServer(server.grpcServer, server.healthServer)
+	snapshotsapi.RegisterSnapshotsServer(s.grpcServer, snapshotservice.FromSnapshotter(s.snapshotter))
+	s.resolver = preheat.NewResolver(cfg.Containerd.Addr, s.snapshotter)
+	nydussnapshotterv1.RegisterNydusSnapshotterServer(s.grpcServer, preheat.NewServer(s.resolver, s.fileSystem))
+	grpc_health_v1.RegisterHealthServer(s.grpcServer, s.healthServer)
 
-	return server, nil
+	return s, nil
 }
 
-// Run starts the snapshotter server and blocks until ctx is done or a fatal
+// Serve starts the snapshotter server and blocks until ctx is done or a fatal
 // serve error occurs, then gracefully shuts down. Daemons and their mounts
 // keep running.
 //
 //	[1] bind gRPC unix socket
 //	    listen    <grpc.addr> (default /run/nydus-snapshotter/nydus-snapshotter.sock)
 //
-//	[2] launch background workers & notify systemd ready
-//	    snapshotter.Run, gc.Run, fileSystem.Run, cfg.Watch, health SERVING, metricsServer.Run
+//	[2] launch background tasks & notify systemd ready
+//	    snapshotter.Run, gc.Run, fileSystem.Run, cfg.Watch, health SERVING, metricsServer.Serve
 //	    SdNotify  READY=1
 //
 //	[3] serve gRPC until ctx.Done() or serve error, then graceful shutdown
-//	    SdNotify STOPPING=1 ─▶ gRPC GracefulStop ─▶ cancel workers & wg.Wait ─▶ Close()
-func (s *Server) Run(ctx context.Context) error {
+//	    SdNotify STOPPING=1 ─▶ gRPC GracefulStop ─▶ metricsServer.Close ─▶ cancel & wg.Wait ─▶ Close()
+func (s *Server) Serve(ctx context.Context) error {
 	defer s.Close()
 
 	if ctx.Err() != nil {
@@ -253,20 +277,19 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	defer listener.Close()
 
-	// Use a dedicated worker context so background workers stay alive while
-	// in-flight gRPC calls drain during GracefulStop.
-	workerCtx, cancelWorkers := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	wg.Go(func() { s.snapshotter.Run(workerCtx) })
-	wg.Go(func() { s.gc.Run(workerCtx) })
-	wg.Go(func() { s.fileSystem.Run(workerCtx) })
-	wg.Go(func() { s.cfg.Watch(workerCtx, s.fileSystem.ReloadConfig) })
+	var wg sync.WaitGroup
+	wg.Go(func() { s.snapshotter.Run(ctx) })
+	wg.Go(func() { s.gc.Run(ctx) })
+	wg.Go(func() { s.fileSystem.Run(ctx) })
+	wg.Go(func() { s.cfg.Watch(ctx, s.fileSystem.ReloadConfig) })
 
 	// Serve the health status, which is SERVING once the registry
 	// credentials are synced.
 	wg.Go(func() {
-		if !s.waitForCredentialSync(workerCtx) {
+		if !s.waitForCredentialSync(ctx) {
 			return
 		}
 
@@ -276,8 +299,8 @@ func (s *Server) Run(ctx context.Context) error {
 	// Serve the metrics server.
 	if s.metricsServer != nil {
 		wg.Go(func() {
-			if err := s.metricsServer.Run(workerCtx); err != nil {
-				log.G(workerCtx).WithError(err).Error("serve metrics")
+			if err := s.metricsServer.Serve(); err != nil {
+				log.G(ctx).WithError(err).Error("serve metrics")
 			}
 		})
 	}
@@ -288,120 +311,117 @@ func (s *Server) Run(ctx context.Context) error {
 		log.G(ctx).WithError(err).Warn("notify systemd ready")
 	}
 
-	// Serve the gRPC server.
-	serveErr := make(chan error, 1)
-	go func() {
-		log.G(ctx).WithField("address", s.cfg.GRPC.Addr).Info("serving snapshotter")
-		err := s.grpcServer.Serve(listener)
-		if errors.Is(err, grpc.ErrServerStopped) {
-			err = nil
+	// Serve the gRPC server until ctx is done or Serve fails.
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+
+		log.G(ctx).Info("stopping nydus-snapshotter")
+		if _, err := sddaemon.SdNotify(false, sddaemon.SdNotifyStopping); err != nil {
+			log.G(ctx).WithError(err).Warn("notify systemd stopping")
 		}
 
-		serveErr <- err
-	}()
+		// Health checks answer NOT_SERVING while in-flight calls drain.
+		s.healthServer.Shutdown()
 
-	select {
-	case err = <-serveErr:
-	case <-ctx.Done():
-		log.G(ctx).Info("stopping nydus-snapshotter")
-		s.stopGRPC()
-		err = <-serveErr
+		stopped := make(chan struct{})
+		go func() {
+			s.grpcServer.GracefulStop()
+			close(stopped)
+		}()
+
+		timer := time.NewTimer(gracefulStopTimeout)
+		defer timer.Stop()
+
+		select {
+		case <-stopped:
+		case <-timer.C:
+			s.grpcServer.Stop()
+			<-stopped
+		}
+	})
+
+	log.G(ctx).WithField("address", s.cfg.GRPC.Addr).Info("serving snapshotter")
+	err = s.grpcServer.Serve(listener)
+	if !stop() {
+		<-done
 	}
 
-	// Stop the background workers and metrics server before Close tears down
+	if errors.Is(err, grpc.ErrServerStopped) {
+		err = nil
+	}
+
+	// Stop the metrics server and background tasks before Close tears down
 	// preheats, stores and client connections.
-	cancelWorkers()
+	if s.metricsServer != nil {
+		s.metricsServer.Close()
+	}
+
+	cancel()
 	wg.Wait()
 	return err
 }
 
 // Close closes the server's owned resources. It is idempotent and called
-// automatically when Run returns.
+// automatically when Serve returns.
 func (s *Server) Close() {
-	s.closeOnce.Do(func() {
-		if s.fileSystem != nil {
-			s.fileSystem.Close()
-		}
-
-		if s.snapshotter != nil {
-			if err := s.snapshotter.Close(); err != nil {
-				log.L.WithError(err).Warn("close snapshotter")
-			}
-		}
-
-		if s.store != nil {
-			if err := s.store.Close(); err != nil {
-				log.L.WithError(err).Warn("close store")
-			}
-		}
-
-		if s.resolver != nil {
-			if err := s.resolver.Close(); err != nil {
-				log.L.WithError(err).Warn("close preheat resolver")
-			}
-		}
-
-		if s.metricsServer != nil {
-			s.metricsServer.Close()
-		}
-
-		if s.systemd != nil {
-			s.systemd.Close()
-		}
-	})
-}
-
-// stopGRPC notifies systemd and gracefully drains in-flight gRPC calls,
-// falling back to a forced stop after gracefulStopTimeout.
-func (s *Server) stopGRPC() {
-	if _, err := sddaemon.SdNotify(false, sddaemon.SdNotifyStopping); err != nil {
-		log.L.WithError(err).Warn("notify systemd stopping")
+	if s.fileSystem != nil {
+		s.fileSystem.Close()
 	}
 
-	// Health checks answer NOT_SERVING while in-flight calls drain.
-	s.healthServer.Shutdown()
-	stopped := make(chan struct{})
-	go func() {
-		s.grpcServer.GracefulStop()
-		close(stopped)
-	}()
-
-	timer := time.NewTimer(gracefulStopTimeout)
-	select {
-	case <-stopped:
-	case <-timer.C:
-		s.grpcServer.Stop()
-		<-stopped
+	if s.snapshotter != nil {
+		if err := s.snapshotter.Close(); err != nil {
+			log.L.WithError(err).Warn("close snapshotter")
+		}
 	}
-	timer.Stop()
+
+	if s.store != nil {
+		if err := s.store.Close(); err != nil {
+			log.L.WithError(err).Warn("close store")
+		}
+	}
+
+	if s.resolver != nil {
+		if err := s.resolver.Close(); err != nil {
+			log.L.WithError(err).Warn("close preheat resolver")
+		}
+	}
+
+	if s.metricsServer != nil {
+		s.metricsServer.Close()
+	}
+
+	if s.systemd != nil {
+		s.systemd.Close()
+	}
 }
 
 // newGRPCListener returns the listener of the gRPC server, a socket bound at
 // grpc.addr.
 func (s *Server) newGRPCListener() (net.Listener, error) {
-	address := s.cfg.GRPC.Addr
-	if err := os.MkdirAll(filepath.Dir(address), 0o700); err != nil {
+	addr := s.cfg.GRPC.Addr
+	if err := os.MkdirAll(filepath.Dir(addr), 0o700); err != nil {
 		return nil, fmt.Errorf("create socket dir: %w", err)
 	}
 
 	// Remove a stale socket, never one another snapshotter still serves.
-	if conn, err := net.DialTimeout("unix", address, socketDialTimeout); err == nil {
+	if conn, err := net.DialTimeout("unix", addr, socketDialTimeout); err == nil {
 		conn.Close()
-		return nil, fmt.Errorf("socket %s is served by another process", address)
+		return nil, fmt.Errorf("socket %s is served by another process", addr)
 	}
 
-	if err := os.Remove(address); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(addr); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("remove stale socket: %w", err)
 	}
 
-	listener, err := net.Listen("unix", address)
+	listener, err := net.Listen("unix", addr)
 	if err != nil {
-		return nil, fmt.Errorf("listen %s: %w", address, err)
+		return nil, fmt.Errorf("listen %s: %w", addr, err)
 	}
 
-	if err := os.Chmod(address, 0o600); err != nil {
+	if err := os.Chmod(addr, 0o600); err != nil {
 		listener.Close()
-		return nil, fmt.Errorf("chmod %s: %w", address, err)
+		return nil, fmt.Errorf("chmod %s: %w", addr, err)
 	}
 
 	return listener, nil
@@ -410,12 +430,12 @@ func (s *Server) newGRPCListener() (net.Listener, error) {
 // waitForCredentialSync waits for the first sync of the registry credentials
 // and reports whether they synced before ctx was done.
 func (s *Server) waitForCredentialSync(ctx context.Context) bool {
-	tick := time.NewTicker(credentialSyncPollInterval)
-	defer tick.Stop()
+	ticker := time.NewTicker(credentialSyncPollInterval)
+	defer ticker.Stop()
 
 	for !s.keychain.Synced() {
 		select {
-		case <-tick.C:
+		case <-ticker.C:
 		case <-ctx.Done():
 			return false
 		}

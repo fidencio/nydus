@@ -60,37 +60,23 @@ func NewServer(addr string, daemons prometheus.Gatherer) (*Server, error) {
 	}, nil
 }
 
-// Run serves /metrics until ctx is done or the server fails, then gracefully
-// shuts down the HTTP server.
-func (s *Server) Run(ctx context.Context) error {
-	defer s.Close()
-
-	errCh := make(chan error, 1)
-	go func() {
-		err := s.server.Serve(s.listener)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-
-		errCh <- err
-	}()
-
-	select {
-	case err := <-errCh:
+// Serve serves /metrics until Close is called or serving fails.
+func (s *Server) Serve() error {
+	if err := s.server.Serve(s.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		if err := s.server.Shutdown(shutdownCtx); err != nil {
-			log.G(ctx).WithError(err).Warn("shut down metrics server")
-		}
-
-		return <-errCh
 	}
+
+	return nil
 }
 
-// Close closes the metrics listener if Run never ran.
+// Close gracefully shuts down the HTTP server and closes its listener.
 func (s *Server) Close() {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := s.server.Shutdown(shutdownCtx); err != nil {
+		log.L.WithError(err).Warn("shut down metrics server")
+	}
+
 	if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		log.L.WithError(err).Warn("close metrics listener")
 	}

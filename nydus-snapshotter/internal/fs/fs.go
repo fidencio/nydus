@@ -16,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,7 +38,7 @@ import (
 
 const (
 	// Version is the nydus format this package serves, the value nydusify
-	// gives the nydus-fs-version label of a Nydus v3 bootstrap layer.
+	// gives the nydus-fs-version label of a Nydus Bootstrap Layer.
 	Version = "7"
 )
 
@@ -51,7 +50,7 @@ const (
 
 // Image identifies the nydus image a container rootfs is built on.
 type Image struct {
-	// ChainID is the chain ID of the bootstrap layer, its snapshot.ref.
+	// ChainID is the chain ID of the Nydus Bootstrap Layer, its snapshot.ref.
 	ChainID string
 
 	// Ref is the image reference blobs are read from.
@@ -131,7 +130,7 @@ type FileSystem interface {
 //
 //	snapshotter ──▶ ReconcileDaemons(listUsedImages)
 //	                  ├─ retry deferred cgroup limits (limits.go)
-//	                  ├─ listDaemonStates(systemd) ∪ store.ListDaemons(nydusd.db)
+//	                  ├─ listDaemonUnitStates(systemd) ∪ store.ListDaemons(nydusd.db)
 //	                  ├─ parallel reconcile (maxConcurrentDaemons = 8):
 //	                  │   ├─ unused or exited ─▶ StopUnit, unmount, rm files, DeleteDaemon
 //	                  │   └─ active & in-use  ─▶ probeDaemons (health check, warn once)
@@ -165,10 +164,20 @@ type FileSystem interface {
 //
 //	<root_dir>/
 //	├── nydusd.db                           persisted daemon & blob metadata (store)
+//	├── snapshots/<id>/fs/image/            Nydus Bootstrap Layer, unpacked by containerd
+//	│   ├── image.boot                      ─▶ hard link ─▶ nydusd/<id>/image.boot
+//	│   └── <blob>.blob.meta                ─▶ hard link ─▶ cache/<blob>.blob.meta
 //	├── cache/                              shared blob cache (protected by gcLock)
+//	│   ├── <blob>.blob.meta                chunk group table, linked from the layer
+//	│   ├── <blob>.blob.data                sparse, decoded plaintext, filled on demand
+//	│   ├── <blob>.group.map                one ready bit per chunk group
+//	│   └── <blob>.prefetch.lock            cross-process prefetch lock
 //	└── nydusd/<id>/
 //	    ├── image.boot                      hard-linked bootstrap
-//	    └── mnt/                            FUSE mountpoint
+//	    └── mnt/                            FUSE mountpoint, the overlay lowerdir
+//
+// The hard links decouple the daemon and the cache from containerd's
+// snapshots: removing a snapshot leaves the files the daemon still reads.
 //
 //	<runtime_dir>/ (tmpfs, credentials never hit disk)
 //	├── nydusd/
@@ -181,6 +190,27 @@ type FileSystem interface {
 //	systemd: system-nydusd.slice
 //	├── nydusd-<id>.service                 long-running image daemon
 //	└── nydusd-preheat-<id>.service         oneshot preheat worker
+//
+// # Read Path
+//
+//	container read(/usr/bin/foo)
+//	  │  overlay lowerdir = <root_dir>/nydusd/<id>/mnt
+//	  ▼
+//	nydusd (FUSE)
+//	  [1] <root_dir>/nydusd/<id>/image.boot (bootstrap, metadata only)
+//	      inode tree + chunk table ─▶ chunk N of foo is at offset Y of blob X
+//	  [2] LocalBlobCache(X).read_at(Y)        (nydus-storage/src/cache/local.rs)
+//	      <cache_dir>/<X>.blob.meta  ─▶ Y falls in chunk group G
+//	      <cache_dir>/<X>.group.map  ─▶ ready bit of G
+//	        ├─ ready     ─▶ pread <cache_dir>/<X>.blob.data at Y
+//	        │               (mmap + memcpy once every group is ready)
+//	        └─ not ready ─▶ range GET from the registry (fetch_size, 2 MiB)
+//	                        ─▶ zstd decode + crc32c check
+//	                        ─▶ write <cache_dir>/<X>.blob.data at Y
+//	                        ─▶ set ready bit of G in <X>.group.map ─▶ return
+//
+// <cache_dir> is cfg.CacheDir(), <root_dir>/cache unless storage.dir is set,
+// the same dir the daemon config, the blob meta links and cache GC use.
 type fileSystem struct {
 	// cfg is the current config, swapped on reload.
 	cfg atomic.Pointer[config.Config]
@@ -208,10 +238,6 @@ type fileSystem struct {
 	// about to use.
 	gcLock sync.Locker
 
-	// unresponsiveDaemons holds the daemonIDs that failed their last health
-	// check, reported once.
-	unresponsiveDaemons sync.Map
-
 	// preheater runs and tracks image preheats.
 	*preheater
 
@@ -238,6 +264,12 @@ type fileSystem struct {
 //	[3] clean stale preheats from a previous run
 //	    cleanupStale  ─▶ StopUnit nydusd-preheat-*.service & rm -rf <runtime_dir>/preheat/<chainID>
 func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, store store.Store, keychain keychain.Keychain, gcLock sync.Locker) (FileSystem, error) {
+	for _, dir := range []string{cfg.CacheDir(), cfg.DaemonRootsDir(), cfg.DaemonRuntimesDir(), cfg.PreheatRuntimesDir()} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("create %s: %w", dir, err)
+		}
+	}
+
 	mountDriver, err := driver.New(cfg.Nydusd.Driver)
 	if err != nil {
 		return nil, err
@@ -254,10 +286,6 @@ func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, store
 	}
 	fs.cfg.Store(cfg)
 	fs.preheater = newPreheater(fs, cfg.Preheat.MaxConcurrentImages)
-
-	if err := fs.prepare(); err != nil {
-		return nil, err
-	}
 
 	deferred, err := fs.limitSlice(ctx, cfg)
 	if err != nil {
@@ -308,14 +336,14 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 	defer f.daemonLocker.Unlock(string(id))
 
 	cfg := f.cfg.Load()
-	d := f.newDaemon(cfg, id)
-	state, err := f.waitForUnitToSettle(ctx, cfg, d.metadata.Unit)
+	daemon := f.newDaemon(cfg, id)
+	state, err := f.waitForUnitToSettle(ctx, cfg, daemon.metadata.Unit)
 	if err != nil {
-		return "", fmt.Errorf("wait for unit %s to settle: %w", d.metadata.Unit, err)
+		return "", fmt.Errorf("wait for unit %s to settle: %w", daemon.metadata.Unit, err)
 	}
 
 	if state == systemd.ActiveStateActive {
-		return f.reuseDaemon(ctx, d)
+		return f.reuseDaemon(ctx, daemon)
 	}
 
 	// Fail fast before credentials are known, or the daemon could never get
@@ -331,7 +359,7 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 
 	start := time.Now()
 	metrics.DaemonStartCount.Inc()
-	if err := f.startDaemon(ctx, cfg, d, ref, image); err != nil {
+	if err := f.startDaemon(ctx, cfg, daemon, ref, image); err != nil {
 		metrics.DaemonStartFailureCount.Inc()
 
 		// Clean up any half-started daemon or metadata using a fresh deadline
@@ -339,8 +367,8 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*cfg.Nydusd.MountTimeout)
 		defer stopCancel()
 
-		if stopErr := f.stopDaemon(stopCtx, d); stopErr != nil {
-			log.G(ctx).WithError(stopErr).WithField("unit", d.metadata.Unit).Error("stop daemon after failed start")
+		if stopErr := f.stopDaemon(stopCtx, daemon); stopErr != nil {
+			log.G(ctx).WithError(stopErr).WithField("unit", daemon.metadata.Unit).Error("stop daemon after failed start")
 		}
 
 		return "", err
@@ -353,12 +381,12 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 			MemoryHigh: uint64(latestCfg.Cgroup.Daemon.MemoryHigh),
 			CPUs:       latestCfg.Cgroup.Daemon.CPUs,
 		}
-		if err := f.systemd.SetResources(ctx, d.metadata.Unit, resources); err != nil {
-			log.G(ctx).WithError(err).WithField("unit", d.metadata.Unit).Warn("apply reloaded daemon limits")
+		if err := f.systemd.SetResources(ctx, daemon.metadata.Unit, resources); err != nil {
+			log.G(ctx).WithError(err).WithField("unit", daemon.metadata.Unit).Warn("apply reloaded daemon limits")
 		}
 	}
 
-	return d.metadata.Mountpoint, nil
+	return daemon.metadata.Mountpoint, nil
 }
 
 // ReconcileDaemons stops every daemon whose image is no longer used, forgets
@@ -384,7 +412,7 @@ func (f *fileSystem) ReconcileDaemons(ctx context.Context, listUsedImages ListUs
 	}
 
 	cfg := f.cfg.Load()
-	daemonStates, err := f.listDaemonStates(ctx, cfg)
+	daemonStates, err := f.listDaemonUnitStates(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -395,8 +423,8 @@ func (f *fileSystem) ReconcileDaemons(ctx context.Context, listUsedImages ListUs
 	if err != nil {
 		return err
 	}
-	for _, d := range storedDaemons {
-		if id, err := daemonIDFromChainID(d.ChainID); err == nil {
+	for _, storedDaemon := range storedDaemons {
+		if id, err := daemonIDFromChainID(storedDaemon.ChainID); err == nil {
 			if _, exists := daemonStates[id]; !exists {
 				daemonStates[id] = systemd.ActiveStateInactive
 			}
@@ -457,9 +485,9 @@ func (f *fileSystem) ListRunningBlobs(ctx context.Context) (map[string]struct{},
 
 	daemonChainIDs := make(map[string]struct{}, len(daemons))
 	blobs := make(map[string]struct{})
-	for _, d := range daemons {
-		daemonChainIDs[d.ChainID] = struct{}{}
-		for _, blob := range d.Blobs {
+	for _, daemon := range daemons {
+		daemonChainIDs[daemon.ChainID] = struct{}{}
+		for _, blob := range daemon.Blobs {
 			blobs[blob] = struct{}{}
 		}
 	}
@@ -467,7 +495,7 @@ func (f *fileSystem) ListRunningBlobs(ctx context.Context) (map[string]struct{},
 	// A daemon running without metadata, as after nydusd.db was lost, reads
 	// blobs no metadata names. Fail rather than leave them out, so cache GC
 	// evicts nothing meanwhile.
-	daemonStates, err := f.listDaemonStates(ctx, f.cfg.Load())
+	daemonStates, err := f.listDaemonUnitStates(ctx, f.cfg.Load())
 	if err != nil {
 		return nil, err
 	}
@@ -514,45 +542,24 @@ func (f *fileSystem) Close() {
 	f.preheater.close()
 }
 
-// probeDaemons checks the health of the daemons in use, reporting each once
-// when it stops answering and once when it answers again, and forgets daemons
-// that are gone. A daemon that does not answer may still serve its containers,
+// probeDaemons checks the health of the daemons in use and reports those that
+// do not answer. A daemon that does not answer may still serve its containers,
 // so it is never stopped here.
 func (f *fileSystem) probeDaemons(ctx context.Context, cfg *config.Config, ids []daemonID) {
+	var unresponsiveCount atomic.Int64
 	workqueue.ParallelizeUntil(ctx, maxConcurrentDaemons, len(ids), func(i int) {
-		d := f.newDaemon(cfg, ids[i])
-		err := f.checkDaemonHealth(ctx, d)
-		// A pass that ended tells nothing about the daemon.
-		if ctx.Err() != nil {
-			return
-		}
-
-		logger := log.G(ctx).WithField("unit", d.metadata.Unit)
-		if err != nil {
-			if _, loaded := f.unresponsiveDaemons.LoadOrStore(d.id, struct{}{}); !loaded {
-				logger.WithError(err).Warn("daemon does not answer, its containers may hang")
-			}
-
-			return
-		}
-
-		if _, loaded := f.unresponsiveDaemons.LoadAndDelete(d.id); loaded {
-			logger.Info("daemon answers again")
+		daemon := f.newDaemon(cfg, ids[i])
+		if err := f.checkDaemonHealth(ctx, daemon); err != nil && ctx.Err() == nil {
+			unresponsiveCount.Add(1)
+			log.G(ctx).WithError(err).WithField("unit", daemon.metadata.Unit).Warn("daemon does not answer, its containers may hang")
 		}
 	})
 
-	unresponsiveCount := 0
-	f.unresponsiveDaemons.Range(func(key, _ any) bool {
-		id := key.(daemonID)
-		if !slices.Contains(ids, id) {
-			f.unresponsiveDaemons.Delete(id)
-			return true
-		}
-
-		unresponsiveCount++
-		return true
-	})
-	metrics.UnresponsiveDaemonGauge.Set(float64(unresponsiveCount))
+	// A pass that ended tells nothing about the daemons.
+	if ctx.Err() != nil {
+		return
+	}
+	metrics.UnresponsiveDaemonGauge.Set(float64(unresponsiveCount.Load()))
 }
 
 // reconcileDaemon stops the daemon of an image when unused, or records an
@@ -571,8 +578,8 @@ func (f *fileSystem) reconcileDaemon(ctx context.Context, cfg *config.Config, id
 	}
 	_, inUse := usedChainIDs[id.ChainID()]
 
-	d := f.newDaemon(cfg, id)
-	state, err := f.systemd.ActiveState(ctx, d.metadata.Unit)
+	daemon := f.newDaemon(cfg, id)
+	state, err := f.systemd.ActiveState(ctx, daemon.metadata.Unit)
 	if err != nil {
 		return err
 	}
@@ -585,13 +592,13 @@ func (f *fileSystem) reconcileDaemon(ctx context.Context, cfg *config.Config, id
 		// Keep the metadata, so the daemon's files are cleaned up once unused.
 		// A daemon whose tmpfs runtime dir is gone went with a reboot, which
 		// is no crash.
-		if _, err := os.Stat(d.runtimeDir); err != nil {
+		if _, err := os.Stat(daemon.runtimeDir); err != nil {
 			return nil
 		}
 
 		// Mark the failure once in persisted metadata so restarts do not double
 		// count or re-report it; the next start writes fresh metadata.
-		metadata, err := f.store.GetDaemon(d.metadata.ChainID)
+		metadata, err := f.store.GetDaemon(daemon.metadata.ChainID)
 		if err != nil {
 			return err
 		}
@@ -610,13 +617,14 @@ func (f *fileSystem) reconcileDaemon(ctx context.Context, cfg *config.Config, id
 		return nil
 	}
 
-	log.G(ctx).WithField("unit", d.metadata.Unit).Info("stopping unused daemon")
-	return f.stopDaemon(ctx, d)
+	log.G(ctx).WithField("unit", daemon.metadata.Unit).Info("stopping unused daemon")
+	return f.stopDaemon(ctx, daemon)
 }
 
-// listDaemonStates returns the active state of each daemon in the slice by
-// daemon ID. A unit of the slice that names no daemon is left out.
-func (f *fileSystem) listDaemonStates(ctx context.Context, cfg *config.Config) (map[daemonID]systemd.ActiveState, error) {
+// listDaemonUnitStates returns the active state of each daemon unit in the
+// slice by daemon ID. A unit of the slice that names no daemon, such as a
+// preheat unit, is left out.
+func (f *fileSystem) listDaemonUnitStates(ctx context.Context, cfg *config.Config) (map[daemonID]systemd.ActiveState, error) {
 	units, err := f.systemd.ListUnits(ctx, cfg.Cgroup.Slice, daemonUnitPattern)
 	if err != nil {
 		return nil, err
@@ -630,17 +638,4 @@ func (f *fileSystem) listDaemonStates(ctx context.Context, cfg *config.Config) (
 	}
 
 	return states, nil
-}
-
-// prepare creates the persistent and runtime directories required by the file
-// system.
-func (f *fileSystem) prepare() error {
-	cfg := f.cfg.Load()
-	for _, dir := range []string{cfg.CacheDir(), cfg.DaemonRootsDir(), cfg.DaemonRuntimesDir(), cfg.PreheatRuntimesDir()} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return fmt.Errorf("create %s: %w", dir, err)
-		}
-	}
-
-	return nil
 }

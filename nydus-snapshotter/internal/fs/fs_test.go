@@ -944,15 +944,13 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, reported := f.unresponsiveDaemons.Load(d.id)
-				assert.True(reported)
 				assert.Equal(float64(1), testutil.ToFloat64(metrics.UnresponsiveDaemonGauge))
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
 		{
-			name:         "forget a used daemon that answers again",
+			name:         "stop reporting a used daemon that answers again",
 			used:         []ListUsedImagesFunc{mockUsed},
 			unresponsive: true,
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
@@ -962,13 +960,11 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, reported := f.unresponsiveDaemons.Load(d.id)
-				assert.False(reported)
 				assert.Zero(testutil.ToFloat64(metrics.UnresponsiveDaemonGauge))
 			},
 		},
 		{
-			name:         "forget an unresponsive daemon that is gone",
+			name:         "stop reporting an unresponsive daemon that is gone",
 			used:         []ListUsedImagesFunc{mockUnused},
 			unresponsive: true,
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
@@ -982,8 +978,6 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, reported := f.unresponsiveDaemons.Load(d.id)
-				assert.False(reported)
 				assert.Zero(testutil.ToFloat64(metrics.UnresponsiveDaemonGauge))
 			},
 		},
@@ -1116,22 +1110,23 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			},
 		},
 		{
-			name:     "pass that ended probes no daemon in use",
-			used:     []ListUsedImagesFunc{mockUsed},
-			canceled: true,
+			name:         "pass that ended probes no daemon in use",
+			used:         []ListUsedImagesFunc{mockUsed},
+			canceled:     true,
+			unresponsive: true,
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.ErrorIs(err, context.Canceled)
-				_, reported := f.unresponsiveDaemons.Load(d.id)
-				assert.False(reported)
+				assert.Equal(float64(1), testutil.ToFloat64(metrics.UnresponsiveDaemonGauge))
 			},
 		},
 		{
-			name: "pass that ended during a probe tells nothing about the daemon",
-			used: []ListUsedImagesFunc{mockUsed},
+			name:         "pass that ended during a probe tells nothing about the daemon",
+			used:         []ListUsedImagesFunc{mockUsed},
+			unresponsive: true,
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 				mc.CheckHealth(gomock.Any()).DoAndReturn(func(context.Context) error {
@@ -1142,8 +1137,7 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.ErrorIs(err, context.Canceled)
-				_, reported := f.unresponsiveDaemons.Load(d.id)
-				assert.False(reported)
+				assert.Equal(float64(1), testutil.ToFloat64(metrics.UnresponsiveDaemonGauge))
 			},
 		},
 		{
@@ -1225,7 +1219,7 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			id, err := daemonIDFromChainID(mockChainID)
 			assert.NoError(t, err)
 			if tc.unresponsive {
-				f.unresponsiveDaemons.Store(id, struct{}{})
+				metrics.UnresponsiveDaemonGauge.Set(1)
 			}
 
 			d := f.newDaemon(f.cfg.Load(), id)

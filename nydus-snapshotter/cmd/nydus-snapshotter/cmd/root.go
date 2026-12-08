@@ -99,5 +99,5 @@ func runNydusSnapshotter(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 
-	return srv.Run(ctx)
+	return srv.Serve(ctx)
 }

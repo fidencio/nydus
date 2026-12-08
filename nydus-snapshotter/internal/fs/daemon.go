@@ -246,7 +246,7 @@ func (f *fileSystem) reuseDaemon(ctx context.Context, d *daemon) (string, error)
 //	[3] link bootstrap (replace existing) & scan blobs
 //	    <root_dir>/snapshots/<id>/fs/image/
 //	    ├── image.boot        ─▶ link ─▶ <root_dir>/nydusd/<chainID>/image.boot
-//	    └── <blob>.blob.meta  ─▶ read ─▶ metadata.Blobs
+//	    └── <blob>.blob.meta  ─▶ list names ─▶ metadata.Blobs (blob IDs)
 //
 //	[4] seed cache & persist metadata under gcLock (so GC never evicts the blobs)
 //	    <root_dir>/snapshots/<id>/fs/image/<blob>.blob.meta

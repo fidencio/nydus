@@ -85,7 +85,7 @@ func (f *fileSystem) Gather() ([]*dto.MetricFamily, error) {
 			continue
 		}
 
-		d := daemons[i]
+		daemon := daemons[i]
 		for name, family := range families {
 			mergedFamily, ok := mergedFamilies[name]
 			if !ok {
@@ -105,8 +105,8 @@ func (f *fileSystem) Gather() ([]*dto.MetricFamily, error) {
 				})
 
 				metric.Label = append(metric.Label,
-					&dto.LabelPair{Name: proto.String(labelChainID), Value: proto.String(d.ChainID)},
-					&dto.LabelPair{Name: proto.String(labelImage), Value: proto.String(d.ImageRef)},
+					&dto.LabelPair{Name: proto.String(labelChainID), Value: proto.String(daemon.ChainID)},
+					&dto.LabelPair{Name: proto.String(labelImage), Value: proto.String(daemon.ImageRef)},
 				)
 
 				slices.SortFunc(metric.Label, func(a, b *dto.LabelPair) int {
