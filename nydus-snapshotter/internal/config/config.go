@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"time"
 
 	"github.com/alecthomas/units"
@@ -144,7 +145,8 @@ type KeychainKubeSecretConfig struct {
 
 // CgroupConfig is the daemon resource config.
 type CgroupConfig struct {
-	// Slice is the slice daemons run in, which holds their total budget.
+	// Slice is the systemd slice daemons run in, which holds their total
+	// budget, e.g. "system-nydusd.slice".
 	Slice string `yaml:"slice"`
 
 	// MemoryMax is the total memory.max of all daemons, 0 for no limit.
@@ -432,6 +434,10 @@ func (c *Config) Validate() error {
 
 	if _, err := labels.Parse(c.Keychain.KubeSecret.LabelSelector); err != nil {
 		return fmt.Errorf("invalid keychain.kube_secret.label_selector: %w", err)
+	}
+
+	if len(c.Cgroup.Slice) > 255 || !regexp.MustCompile(`^[A-Za-z0-9:_.\\]+(-[A-Za-z0-9:_.\\]+)*\.slice$`).MatchString(c.Cgroup.Slice) {
+		return fmt.Errorf("invalid cgroup.slice %q, want a systemd slice name ending in .slice", c.Cgroup.Slice)
 	}
 
 	if c.Cgroup.MemoryMax < 0 {

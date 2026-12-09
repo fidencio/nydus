@@ -538,6 +538,16 @@ func TestConfig_Validate(t *testing.T) {
 			},
 		},
 		{
+			name: "dragonfly scheduler endpoint without a scheme",
+			mutate: func(cfg *Config) {
+				cfg.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint = "scheduler:8002"
+			},
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, `nydusd.config.backend.config.dragonfly.scheduler_endpoint must be a URL with a scheme and a host, got "scheduler:8002"`)
+			},
+		},
+		{
 			name: "dragonfly request timeout that is not positive",
 			mutate: func(cfg *Config) {
 				cfg.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint, cfg.Nydusd.Config.Backend.Config.Dragonfly.RequestTimeout = mockSchedulerEndpoint, 0
@@ -554,7 +564,17 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
-				assert.EqualError(err, "nydusd.config.backend.config.dragonfly.max_retries must not be negative")
+				assert.EqualError(err, "nydusd.config.backend.config.dragonfly.max_retries must be within [0, 3]")
+			},
+		},
+		{
+			name: "dragonfly retries above three",
+			mutate: func(cfg *Config) {
+				cfg.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint, cfg.Nydusd.Config.Backend.Config.Dragonfly.MaxRetries = mockSchedulerEndpoint, 4
+			},
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "nydusd.config.backend.config.dragonfly.max_retries must be within [0, 3]")
 			},
 		},
 		{
@@ -671,6 +691,46 @@ func TestConfig_Validate(t *testing.T) {
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "cgroup.cpus is out of range")
+			},
+		},
+		{
+			name:   "empty cgroup slice",
+			mutate: func(cfg *Config) { cfg.Cgroup.Slice = "" },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, `invalid cgroup.slice "", want a systemd slice name ending in .slice`)
+			},
+		},
+		{
+			name:   "root cgroup slice",
+			mutate: func(cfg *Config) { cfg.Cgroup.Slice = "-.slice" },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, `invalid cgroup.slice "-.slice", want a systemd slice name ending in .slice`)
+			},
+		},
+		{
+			name:   "cgroup slice without suffix",
+			mutate: func(cfg *Config) { cfg.Cgroup.Slice = "system-nydusd" },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, `invalid cgroup.slice "system-nydusd", want a systemd slice name ending in .slice`)
+			},
+		},
+		{
+			name:   "cgroup slice with slash",
+			mutate: func(cfg *Config) { cfg.Cgroup.Slice = "system/nydusd.slice" },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, `invalid cgroup.slice "system/nydusd.slice", want a systemd slice name ending in .slice`)
+			},
+		},
+		{
+			name:   "cgroup slice with empty component",
+			mutate: func(cfg *Config) { cfg.Cgroup.Slice = "system--nydusd.slice" },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, `invalid cgroup.slice "system--nydusd.slice", want a systemd slice name ending in .slice`)
 			},
 		},
 		{

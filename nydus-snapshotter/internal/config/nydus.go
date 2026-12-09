@@ -222,6 +222,11 @@ func (c *NydusConfig) Validate() error {
 
 	// Dragonfly counts only with a scheduler endpoint.
 	if c.Backend.Config.Dragonfly.SchedulerEndpoint != "" {
+		parsedURL, err := url.Parse(c.Backend.Config.Dragonfly.SchedulerEndpoint)
+		if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
+			return fmt.Errorf("nydusd.config.backend.config.dragonfly.scheduler_endpoint must be a URL with a scheme and a host, got %q", c.Backend.Config.Dragonfly.SchedulerEndpoint)
+		}
+
 		if c.Backend.Config.Dragonfly.RequestTimeout <= 0 {
 			return errors.New("nydusd.config.backend.config.dragonfly.request_timeout must be positive")
 		}
@@ -230,8 +235,8 @@ func (c *NydusConfig) Validate() error {
 			return errors.New("nydusd.config.backend.config.dragonfly.request_read_timeout must be positive")
 		}
 
-		if c.Backend.Config.Dragonfly.MaxRetries < 0 {
-			return errors.New("nydusd.config.backend.config.dragonfly.max_retries must not be negative")
+		if c.Backend.Config.Dragonfly.MaxRetries < 0 || c.Backend.Config.Dragonfly.MaxRetries > 3 {
+			return errors.New("nydusd.config.backend.config.dragonfly.max_retries must be within [0, 3]")
 		}
 	}
 
