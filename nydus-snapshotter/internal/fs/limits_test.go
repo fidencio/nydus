@@ -38,8 +38,9 @@ func TestFileSystem_ReloadConfig(t *testing.T) {
 			name:  "apply limits",
 			usage: 1 << 30,
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, usage uint64) {
+				memoryMax := uint64(4 << 30)
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
-				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, systemd.Resources{MemoryMax: 4 << 30, CPUs: 2}).Return(nil).Times(1)
+				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, systemd.Resources{MemoryMax: &memoryMax, MemoryHigh: 3 << 30, CPUs: 2}).Return(nil).Times(1)
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 				m.SetResources(gomock.Any(), mockUnit, systemd.Resources{MemoryHigh: 1 << 30}).Return(nil).Times(1)
 			},
@@ -118,10 +119,11 @@ func TestFileSystem_ReloadConfig(t *testing.T) {
 			},
 		},
 		{
-			name:  "defer memory max below usage",
+			name:  "defer memory max below usage while applying memory high and cpus",
 			usage: 5 << 30,
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, usage uint64) {
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
+				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, systemd.Resources{MemoryHigh: 3 << 30, CPUs: 2}).Return(nil).Times(1)
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, err error) {
@@ -166,6 +168,7 @@ func TestFileSystem_ReloadConfig(t *testing.T) {
 
 			next := *cfg
 			next.Cgroup.MemoryMax = 4 << 30
+			next.Cgroup.MemoryHigh = 3 << 30
 			next.Cgroup.CPUs = 2
 			next.Cgroup.Daemon.MemoryHigh = 1 << 30
 			tc.expect(t, f, f.ReloadConfig(t.Context(), &next))

@@ -57,7 +57,7 @@ func TestUnit_properties(t *testing.T) {
 				assert.Equal([][]byte{[]byte("NYDUS_CHAIN_ID=sha256:ab")}, properties["LogExtraFields"])
 				assert.Equal(true, properties["MemoryAccounting"])
 				assert.Equal(uint64(1<<30), properties["MemoryHigh"])
-				assert.Equal(uint64(math.MaxUint64), properties["MemoryMax"])
+				assert.NotContains(properties, "MemoryMax")
 				assert.Equal(uint64(math.MaxUint64), properties["CPUQuotaPerSecUSec"])
 			},
 		},
@@ -103,6 +103,8 @@ func TestUnit_properties(t *testing.T) {
 }
 
 func TestResources_properties(t *testing.T) {
+	zero := uint64(0)
+	eightGiB := uint64(8 << 30)
 	tests := []struct {
 		name      string
 		resources *Resources
@@ -110,7 +112,7 @@ func TestResources_properties(t *testing.T) {
 	}{
 		{
 			name:      "zero is no limit",
-			resources: &Resources{},
+			resources: &Resources{MemoryMax: &zero},
 			expect: func(t *testing.T, properties map[string]any) {
 				assert := assert.New(t)
 				assert.Equal(uint64(math.MaxUint64), properties["MemoryMax"])
@@ -120,12 +122,22 @@ func TestResources_properties(t *testing.T) {
 		},
 		{
 			name:      "limits pass through",
-			resources: &Resources{MemoryMax: 8 << 30, MemoryHigh: 6 << 30, CPUs: 4},
+			resources: &Resources{MemoryMax: &eightGiB, MemoryHigh: 6 << 30, CPUs: 4},
 			expect: func(t *testing.T, properties map[string]any) {
 				assert := assert.New(t)
 				assert.Equal(uint64(8<<30), properties["MemoryMax"])
 				assert.Equal(uint64(6<<30), properties["MemoryHigh"])
 				assert.Equal(uint64(4_000_000), properties["CPUQuotaPerSecUSec"])
+			},
+		},
+		{
+			name:      "nil memory max keeps existing limit while applying other limits",
+			resources: &Resources{MemoryHigh: 2 << 30, CPUs: 1},
+			expect: func(t *testing.T, properties map[string]any) {
+				assert := assert.New(t)
+				assert.NotContains(properties, "MemoryMax")
+				assert.Equal(uint64(2<<30), properties["MemoryHigh"])
+				assert.Equal(uint64(1_000_000), properties["CPUQuotaPerSecUSec"])
 			},
 		},
 		{

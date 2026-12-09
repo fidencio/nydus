@@ -298,6 +298,10 @@ func TestNew(t *testing.T) {
 			expect: func(t *testing.T, s Store, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
+				assert.NoError(s.(*store).db.View(func(tx *bolt.Tx) error {
+					assert.Equal([]byte("2"), tx.Bucket(bucketKeyV1).Get(bucketKeyDBVersion))
+					return nil
+				}))
 				assert.NoError(s.Close())
 			},
 		},
@@ -323,7 +327,7 @@ func TestNew(t *testing.T) {
 			},
 		},
 		{
-			name: "unsupported schema version",
+			name: "advance an older compatible schema version",
 			prepare: func(t *testing.T, path string) {
 				db, err := bolt.Open(path, 0o600, nil)
 				assert.NoError(t, err)
@@ -339,7 +343,12 @@ func TestNew(t *testing.T) {
 			},
 			expect: func(t *testing.T, s Store, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "unsupported store schema version 0")
+				assert.NoError(err)
+				assert.NoError(s.(*store).db.View(func(tx *bolt.Tx) error {
+					assert.Equal([]byte("1"), tx.Bucket(bucketKeyV1).Get(bucketKeyDBVersion))
+					return nil
+				}))
+				assert.NoError(s.Close())
 			},
 		},
 		{

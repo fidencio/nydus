@@ -225,17 +225,18 @@ func New(path string) (Store, error) {
 			return fmt.Errorf("create bucket %s: %w", bucketKeyV1, err)
 		}
 
+		var version int
 		if rawVersion := root.Get(bucketKeyDBVersion); rawVersion != nil {
-			version, err := strconv.Atoi(string(rawVersion))
+			version, err = strconv.Atoi(string(rawVersion))
 			if err != nil {
 				return fmt.Errorf("decode schema version: %w", err)
 			}
+		}
 
-			if version < dbVersion {
-				return fmt.Errorf("unsupported store schema version %d, want at least %d", version, dbVersion)
+		if version < dbVersion {
+			if err := root.Put(bucketKeyDBVersion, strconv.AppendInt(nil, dbVersion, 10)); err != nil {
+				return fmt.Errorf("put schema version: %w", err)
 			}
-		} else if err := root.Put(bucketKeyDBVersion, strconv.AppendInt(nil, dbVersion, 10)); err != nil {
-			return fmt.Errorf("put schema version: %w", err)
 		}
 
 		for _, key := range [][]byte{bucketKeyDaemons, bucketKeyBlobs} {

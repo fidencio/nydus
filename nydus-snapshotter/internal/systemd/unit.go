@@ -23,8 +23,9 @@ const (
 
 // Resources are cgroup limits of a unit; 0 means no limit.
 type Resources struct {
-	// MemoryMax is memory.max in bytes.
-	MemoryMax uint64
+	// MemoryMax is memory.max in bytes: nil leaves the existing limit
+	// unchanged, 0 removes the limit.
+	MemoryMax *uint64
 
 	// MemoryHigh is memory.high in bytes.
 	MemoryHigh uint64
@@ -35,22 +36,27 @@ type Resources struct {
 }
 
 // properties returns the cgroup properties. No limit is sent as
-// math.MaxUint64, systemd's CGROUP_LIMIT_MAX and USEC_INFINITY, and never
-// left out, so applying the resources again removes a limit set before.
-// Memory accounting is always on, so MemoryCurrent has a value whatever
-// DefaultMemoryAccounting the host sets.
+// math.MaxUint64, systemd's CGROUP_LIMIT_MAX and USEC_INFINITY, so applying
+// the resources again removes a limit set before. A nil MemoryMax is left out
+// to keep an existing memory.max untouched. Memory accounting is always on, so
+// MemoryCurrent has a value whatever DefaultMemoryAccounting the host sets.
 func (r *Resources) properties() []systemddbus.Property {
 	var cpuQuota uint64
 	if r.CPUs > 0 {
 		cpuQuota = uint64(math.Round(r.CPUs*100)) * usecPerPercent
 	}
 
-	return []systemddbus.Property{
+	properties := []systemddbus.Property{
 		newProp("MemoryAccounting", true),
-		newProp("MemoryMax", cmp.Or(r.MemoryMax, math.MaxUint64)),
 		newProp("MemoryHigh", cmp.Or(r.MemoryHigh, math.MaxUint64)),
 		newProp("CPUQuotaPerSecUSec", cmp.Or(cpuQuota, math.MaxUint64)),
 	}
+
+	if r.MemoryMax != nil {
+		properties = append(properties, newProp("MemoryMax", cmp.Or(*r.MemoryMax, math.MaxUint64)))
+	}
+
+	return properties
 }
 
 // Unit is a transient service unit.
