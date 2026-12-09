@@ -68,6 +68,16 @@ type Endpoint struct {
 	CACerts []string
 }
 
+// Host returns the registry host (with optional port) of Addr.
+func (e *Endpoint) Host() string {
+	parsedURL, err := url.Parse(e.Addr)
+	if err != nil {
+		return ""
+	}
+
+	return parsedURL.Host
+}
+
 // Apply applies the content of a hosts.toml of the host directory dir, and
 // fails on one a nydus daemon cannot use.
 func (e *Endpoint) Apply(data []byte, dir string) error {

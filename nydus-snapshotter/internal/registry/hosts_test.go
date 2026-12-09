@@ -496,3 +496,38 @@ func TestNormalizeHost(t *testing.T) {
 		})
 	}
 }
+
+func TestEndpoint_Host(t *testing.T) {
+	tests := []struct {
+		name   string
+		addr   string
+		expect string
+	}{
+		{
+			name:   "host without port",
+			addr:   "https://harbor.internal",
+			expect: "harbor.internal",
+		},
+		{
+			name:   "host with port and path prefix",
+			addr:   "https://harbor.internal:8443/proxy",
+			expect: "harbor.internal:8443",
+		},
+		{
+			name:   "ipv6 host with port",
+			addr:   "https://[fd00::1]:5000",
+			expect: "[fd00::1]:5000",
+		},
+		{
+			name:   "malformed addr",
+			addr:   "://bad",
+			expect: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expect, (&Endpoint{Addr: tc.addr}).Host())
+		})
+	}
+}

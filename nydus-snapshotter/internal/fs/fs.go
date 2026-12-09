@@ -527,12 +527,12 @@ func (f *fileSystem) ListRunningBlobs(ctx context.Context) (map[string]struct{},
 //	    keychain.Run(ctx, syncer.enqueue) ─▶ watch Secret changes
 //	    syncer.run(ctx)                   ─▶ sync updated credentials via workqueue
 func (f *fileSystem) Run(ctx context.Context) {
-	// Only the credentials of kube_secret change behind the snapshotter.
-	if !f.cfg.Load().Keychain.KubeSecret.Enable {
+	cfg := f.cfg.Load()
+	if !cfg.Keychain.KubeSecret.Enable {
 		return
 	}
 
-	syncer := newCredentialSyncer(f.keychain, f.store, f.newDaemonClient)
+	syncer := newCredentialSyncer(f.keychain, f.store, registry.NewHosts(cfg.Registry.ConfigPath), f.newDaemonClient)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 

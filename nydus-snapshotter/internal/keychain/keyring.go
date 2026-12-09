@@ -7,7 +7,6 @@
 package keychain
 
 import (
-	"cmp"
 	"encoding/base64"
 	"fmt"
 	"maps"
@@ -64,24 +63,16 @@ func (k *keyring) lookup(target registryKey) []credential {
 		}
 	}
 
-	// Sort matched keys from most to least specific: fewer host wildcards
-	// first, then longer path, then reverse lexicographical order for
-	// deterministic tie-breaking.
-	slices.SortFunc(keys, func(a, b registryKey) int {
-		aHost, aPath, _ := strings.Cut(string(a), "/")
-		bHost, bPath, _ := strings.Cut(string(b), "/")
-		if c := cmp.Compare(strings.Count(aHost, "*"), strings.Count(bHost, "*")); c != 0 {
-			return c
-		}
+	if len(keys) == 0 {
+		return nil
+	}
 
-		if c := cmp.Compare(len(bPath), len(aPath)); c != 0 {
-			return c
-		}
+	// Reverse sort the keys, so more specific keys match first: for
+	// quay.io/coreos/etcd, quay.io/coreos comes before quay.io.
+	slices.Sort(keys)
+	slices.Reverse(keys)
 
-		return cmp.Compare(b, a)
-	})
-
-	var creds []credential
+	creds := make([]credential, 0, len(keys))
 	for _, key := range keys {
 		creds = append(creds, k.credentials[key]...)
 	}

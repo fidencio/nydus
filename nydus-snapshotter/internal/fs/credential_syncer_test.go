@@ -27,6 +27,7 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	nydusdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd/mocks"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 	storemocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store/mocks"
 	systemdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd/mocks"
@@ -35,9 +36,10 @@ import (
 
 func TestCredentialSyncer_syncDaemonCredential(t *testing.T) {
 	tests := []struct {
-		name   string
-		mock   func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder)
-		expect func(t *testing.T, p *credentialSyncer)
+		name               string
+		registryConfigPath func(t *testing.T) string
+		mock               func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder)
+		expect             func(t *testing.T, p *credentialSyncer)
 	}{
 		{
 			name: "push changed credential",
@@ -51,6 +53,29 @@ func TestCredentialSyncer_syncDaemonCredential(t *testing.T) {
 				total := testutil.ToFloat64(metrics.DaemonCredentialSyncCount)
 				assert.NoError(p.syncDaemonCredential(t.Context(), mockRecord.ChainID))
 				assert.Equal(total+1, testutil.ToFloat64(metrics.DaemonCredentialSyncCount))
+			},
+		},
+		{
+			name: "resolve credential against redirected server host",
+			registryConfigPath: func(t *testing.T) string {
+				dir := t.TempDir()
+				hostDir := filepath.Join(dir, "registry.example.com")
+				assert.NoError(t, os.MkdirAll(hostDir, 0o755))
+				assert.NoError(t, os.WriteFile(filepath.Join(hostDir, registry.HostsFile), []byte(`server = "https://harbor.internal"`), 0o644))
+				return dir
+			},
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(1)
+				k.Resolve(gomock.Any(), &registry.Reference{
+					Name:       mockRecord.ImageRef + ":latest",
+					Registry:   "harbor.internal",
+					Repository: "team/app",
+				}).Return(mockCredential, nil).Times(1)
+				c.UpdateBasicAuth(gomock.Any(), mockCredential).Return(nil).Times(1)
+			},
+			expect: func(t *testing.T, p *credentialSyncer) {
+				assert := assert.New(t)
+				assert.NoError(p.syncDaemonCredential(t.Context(), mockRecord.ChainID))
 			},
 		},
 		{
@@ -305,7 +330,12 @@ func TestCredentialSyncer_syncDaemonCredential(t *testing.T) {
 			client := nydusdmocks.NewMockClient(ctl)
 			tc.mock(keychain.EXPECT(), records.EXPECT(), client.EXPECT())
 
-			p := newCredentialSyncer(keychain, records, func(string) nydusd.Client { return client })
+			var configPath string
+			if tc.registryConfigPath != nil {
+				configPath = tc.registryConfigPath(t)
+			}
+
+			p := newCredentialSyncer(keychain, records, registry.NewHosts(configPath), func(string) nydusd.Client { return client })
 			defer p.queue.ShutDown()
 			tc.expect(t, p)
 		})
@@ -366,7 +396,7 @@ func TestCredentialSyncer_processNext(t *testing.T) {
 			client := nydusdmocks.NewMockClient(ctl)
 			tc.mock(keychain.EXPECT(), records.EXPECT(), client.EXPECT())
 
-			p := newCredentialSyncer(keychain, records, func(string) nydusd.Client { return client })
+			p := newCredentialSyncer(keychain, records, registry.NewHosts(""), func(string) nydusd.Client { return client })
 			defer p.queue.ShutDown()
 			tc.expect(t, p)
 		})
@@ -438,7 +468,7 @@ func TestCredentialSyncer_enqueue(t *testing.T) {
 			records := storemocks.NewMockStore(ctl)
 			tc.mock(records.EXPECT())
 
-			p := newCredentialSyncer(keychainmocks.NewMockKeychain(ctl), records, nil)
+			p := newCredentialSyncer(keychainmocks.NewMockKeychain(ctl), records, registry.NewHosts(""), nil)
 			defer p.queue.ShutDown()
 			p.synced.Store(mockRecord.ChainID, syncedCredential{})
 			p.synced.Store(mockOtherRecord.ChainID, syncedCredential{})

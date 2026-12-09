@@ -68,6 +68,9 @@ type credentialSyncer struct {
 	// store lists and loads daemons.
 	store store.Store
 
+	// hosts resolves registry endpoints from certs.d.
+	hosts *registry.Hosts
+
 	// newDaemonClient returns a client of a daemon API socket.
 	newDaemonClient func(socket string) nydusd.Client
 
@@ -82,10 +85,11 @@ type credentialSyncer struct {
 
 // newCredentialSyncer returns a credentialSyncer that syncs credentials from
 // keychain to daemons in store.
-func newCredentialSyncer(keychain keychain.Keychain, store store.Store, newDaemonClient func(socket string) nydusd.Client) *credentialSyncer {
+func newCredentialSyncer(keychain keychain.Keychain, store store.Store, hosts *registry.Hosts, newDaemonClient func(socket string) nydusd.Client) *credentialSyncer {
 	return &credentialSyncer{
 		keychain:        keychain,
 		store:           store,
+		hosts:           hosts,
 		newDaemonClient: newDaemonClient,
 		queue:           workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
 		synced:          &sync.Map{},
@@ -197,7 +201,17 @@ func (c *credentialSyncer) syncDaemonCredential(ctx context.Context, chainID str
 		return nil
 	}
 
-	credential, err := c.keychain.Resolve(ctx, ref)
+	endpoint, err := c.hosts.Resolve(ref.Registry)
+	if err != nil {
+		logger.WithError(err).Error("skip syncing credential")
+		return nil
+	}
+
+	credential, err := c.keychain.Resolve(ctx, &registry.Reference{
+		Name:       ref.Name,
+		Registry:   endpoint.Host(),
+		Repository: ref.Repository,
+	})
 	if err != nil {
 		logger.WithError(err).Error("skip syncing credential")
 		return nil

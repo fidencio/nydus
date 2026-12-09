@@ -383,7 +383,15 @@ func (f *fileSystem) writeDaemonConfig(ctx context.Context, cfg *config.Config, 
 		return err
 	}
 
-	credential, err := f.keychain.Resolve(ctx, ref)
+	// Resolve credentials against the endpoint host rather than the original
+	// image registry, matching containerd's docker authorizer, so credentials
+	// for a redirected server are found and original registry credentials are
+	// not sent to another host.
+	credential, err := f.keychain.Resolve(ctx, &registry.Reference{
+		Name:       ref.Name,
+		Registry:   endpoint.Host(),
+		Repository: ref.Repository,
+	})
 	if err != nil {
 		return fmt.Errorf("resolve credential of %s: %w", ref.Name, err)
 	}

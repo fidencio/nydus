@@ -1789,6 +1789,26 @@ func TestFileSystem_writeDaemonConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "credential resolved against redirected server host",
+			mock: func(m *keychainmocks.MockKeychainMockRecorder) {
+				m.Resolve(gomock.Any(), &registry.Reference{
+					Name:       mockImageRef,
+					Registry:   "harbor.internal:8443",
+					Repository: "team/app",
+				}).Return(mockCredential, nil).Times(1)
+			},
+			prepare: func(t *testing.T, hostDir string) {
+				assert.NoError(t, os.WriteFile(filepath.Join(hostDir, registry.HostsFile), []byte(`server = "https://harbor.internal:8443/proxy"`), 0o644))
+			},
+			expect: func(t *testing.T, d *daemon, written map[string]any, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				backendCfg := written["backend"].(map[string]any)["config"].(map[string]any)
+				assert.Equal("https://harbor.internal:8443/proxy", backendCfg["addr"])
+				assert.Equal(mockCredential, backendCfg["auth"])
+			},
+		},
+		{
 			name: "credential that cannot be resolved",
 			mock: func(m *keychainmocks.MockKeychainMockRecorder) {
 				m.Resolve(gomock.Any(), gomock.Any()).Return("", errors.New("foo")).Times(1)
