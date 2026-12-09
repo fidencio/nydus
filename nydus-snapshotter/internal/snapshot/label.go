@@ -8,6 +8,8 @@ package snapshot
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
@@ -99,42 +101,61 @@ func (l labels) prefetchScope() (string, error) {
 // The format is containerd's, "<container id>:<host id>:<size>" ranges joined
 // by commas.
 func (l labels) rootIDPair() (uid, gid int, ok bool, err error) {
-	uidMap, hasUID := l[snapshots.LabelSnapshotUIDMapping]
-	gidMap, hasGID := l[snapshots.LabelSnapshotGIDMapping]
+	_, hasUID := l[snapshots.LabelSnapshotUIDMapping]
+	_, hasGID := l[snapshots.LabelSnapshotGIDMapping]
 	if !hasUID && !hasGID {
 		return 0, 0, false, nil
 	}
 
-	parse := func(mapping string) (int, error) {
-		if mapping == "" {
-			return 0, nil
-		}
-
-		for entry := range strings.SplitSeq(mapping, ",") {
-			var containerID, hostID, size uint32
-			if _, err := fmt.Sscanf(entry, "%d:%d:%d", &containerID, &hostID, &size); err != nil {
-				return 0, fmt.Errorf("parse id mapping %q: %w", entry, errdefs.ErrInvalidArgument)
-			}
-
-			if containerID == 0 && size > 0 {
-				return int(hostID), nil
-			}
-		}
-
-		return 0, fmt.Errorf("id mapping %q does not map container root: %w", mapping, errdefs.ErrInvalidArgument)
+	uid, err = l.rootID(snapshots.LabelSnapshotUIDMapping)
+	if err != nil {
+		return 0, 0, false, err
 	}
 
-	uid, err = parse(uidMap)
+	gid, err = l.rootID(snapshots.LabelSnapshotGIDMapping)
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("label %s: %w", snapshots.LabelSnapshotUIDMapping, err)
-	}
-
-	gid, err = parse(gidMap)
-	if err != nil {
-		return 0, 0, false, fmt.Errorf("label %s: %w", snapshots.LabelSnapshotGIDMapping, err)
+		return 0, 0, false, err
 	}
 
 	return uid, gid, true, nil
+}
+
+// rootID returns the host ID container root maps to under the
+// "<container id>:<host id>:<size>" ranges of label key, 0 when the label is
+// empty.
+func (l labels) rootID(key string) (int, error) {
+	mapping := l[key]
+	if mapping == "" {
+		return 0, nil
+	}
+
+	rootID := -1
+	for entry := range strings.SplitSeq(mapping, ",") {
+		parts := strings.Split(entry, ":")
+		if len(parts) != 3 {
+			return 0, fmt.Errorf("label %s: parse id mapping %q: %w", key, entry, errdefs.ErrInvalidArgument)
+		}
+
+		var fields [3]uint64
+		for i, part := range parts {
+			value, err := strconv.ParseUint(part, 10, 32)
+			if err != nil || value == math.MaxUint32 {
+				return 0, fmt.Errorf("label %s: parse id mapping %q: %w", key, entry, errdefs.ErrInvalidArgument)
+			}
+
+			fields[i] = value
+		}
+
+		if rootID < 0 && fields[0] == 0 && fields[2] > 0 {
+			rootID = int(fields[1])
+		}
+	}
+
+	if rootID < 0 {
+		return 0, fmt.Errorf("label %s: id mapping %q does not map container root: %w", key, mapping, errdefs.ErrInvalidArgument)
+	}
+
+	return rootID, nil
 }
 
 // dropIDMap removes the uid/gid mapping labels from a snapshot of an unpack

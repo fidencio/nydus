@@ -214,6 +214,38 @@ func TestLabels_rootIDPair(t *testing.T) {
 				assert.ErrorIs(err, errdefs.ErrInvalidArgument)
 			},
 		},
+		{
+			name:   "mapping with trailing garbage",
+			labels: labels{snapshots.LabelSnapshotUIDMapping: "0:100000:65536garbage"},
+			expect: func(t *testing.T, uid, gid int, ok bool, err error) {
+				assert := assert.New(t)
+				assert.ErrorIs(err, errdefs.ErrInvalidArgument)
+			},
+		},
+		{
+			name:   "invalid range after valid root range",
+			labels: labels{snapshots.LabelSnapshotUIDMapping: "0:100000:65536,bad"},
+			expect: func(t *testing.T, uid, gid int, ok bool, err error) {
+				assert := assert.New(t)
+				assert.ErrorIs(err, errdefs.ErrInvalidArgument)
+			},
+		},
+		{
+			name:   "invalid host id 4294967295",
+			labels: labels{snapshots.LabelSnapshotUIDMapping: "0:4294967295:1"},
+			expect: func(t *testing.T, uid, gid int, ok bool, err error) {
+				assert := assert.New(t)
+				assert.ErrorIs(err, errdefs.ErrInvalidArgument)
+			},
+		},
+		{
+			name:   "negative id in mapping",
+			labels: labels{snapshots.LabelSnapshotUIDMapping: "0:-1:1"},
+			expect: func(t *testing.T, uid, gid int, ok bool, err error) {
+				assert := assert.New(t)
+				assert.ErrorIs(err, errdefs.ErrInvalidArgument)
+			},
+		},
 	}
 
 	for _, tc := range tests {
