@@ -296,6 +296,11 @@ func TestFileSystem_MountImage(t *testing.T) {
 			name: "reuse a ready daemon",
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
 				mounted.Store(true)
+				assert.NoError(t, f.store.PutDaemon(&store.Daemon{
+					ChainID: mockChainID,
+					State:   store.DaemonStateRunning,
+					Blobs:   []string{mockBlobID},
+				}))
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
 				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
 			},
@@ -304,6 +309,61 @@ func TestFileSystem_MountImage(t *testing.T) {
 				mountpoint, err := f.MountImage(t.Context(), image)
 				assert.NoError(err)
 				assert.Equal(filepath.Join(f.cfg.Load().DaemonRootDir(mockID), "mnt"), mountpoint)
+			},
+		},
+		{
+			name: "reuse a ready daemon with a missing store record",
+			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
+				mounted.Store(true)
+				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
+				mc.GetDaemon(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
+			},
+			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
+				assert := assert.New(t)
+				mountpoint, err := f.MountImage(t.Context(), image)
+				assert.NoError(err)
+				assert.Equal(filepath.Join(f.cfg.Load().DaemonRootDir(mockID), "mnt"), mountpoint)
+
+				record, err := f.store.GetDaemon(mockChainID)
+				assert.NoError(err)
+				assert.Equal(store.DaemonStateRunning, record.State)
+				assert.Equal(mockImageRef, record.ImageRef)
+				assert.Equal([]string{mockBlobID}, record.Blobs)
+				assert.Equal(mockDaemonInfo.Version, record.Version)
+				assert.Equal(mockDaemonInfo.Capabilities, record.Capabilities)
+				assert.False(record.CreatedAt.IsZero())
+			},
+		},
+		{
+			name: "reuse a ready daemon stuck in starting state",
+			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
+				mounted.Store(true)
+				assert.NoError(t, f.store.PutDaemon(&store.Daemon{
+					ChainID:   mockChainID,
+					State:     store.DaemonStateStarting,
+					ImageRef:  mockImageRef,
+					Blobs:     []string{mockBlobID},
+					CreatedAt: time.Unix(1_700_000_000, 0).UTC(),
+				}))
+				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
+				mc.GetDaemon(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
+			},
+			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
+				assert := assert.New(t)
+				mountpoint, err := f.MountImage(t.Context(), image)
+				assert.NoError(err)
+				assert.Equal(filepath.Join(f.cfg.Load().DaemonRootDir(mockID), "mnt"), mountpoint)
+
+				record, err := f.store.GetDaemon(mockChainID)
+				assert.NoError(err)
+				assert.Equal(store.DaemonStateRunning, record.State)
+				assert.Equal(mockImageRef, record.ImageRef)
+				assert.Equal([]string{mockBlobID}, record.Blobs)
+				assert.Equal(mockDaemonInfo.Version, record.Version)
+				assert.Equal(mockDaemonInfo.Capabilities, record.Capabilities)
+				assert.Equal(time.Unix(1_700_000_000, 0).UTC(), record.CreatedAt)
 			},
 		},
 		{

@@ -343,7 +343,7 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 	}
 
 	if state == systemd.ActiveStateActive {
-		return f.reuseDaemon(ctx, daemon)
+		return f.reuseDaemon(ctx, daemon, image)
 	}
 
 	// Fail fast before credentials are known, or the daemon could never get

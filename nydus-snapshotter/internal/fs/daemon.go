@@ -214,10 +214,11 @@ func (f *fileSystem) stopDaemon(ctx context.Context, d *daemon) error {
 	return f.store.DeleteDaemon(d.metadata.ChainID)
 }
 
-// reuseDaemon returns the mountpoint of a running daemon once it answers. One
-// that does not answer may still serve containers, so it is reported
-// unavailable and never stopped here; ReconcileDaemons stops it once unused.
-func (f *fileSystem) reuseDaemon(ctx context.Context, d *daemon) (string, error) {
+// reuseDaemon returns the mountpoint of a running daemon once it answers,
+// restoring its store metadata when missing or still starting. One that does
+// not answer may still serve containers, so it is reported unavailable and
+// never stopped here; ReconcileDaemons stops it once unused.
+func (f *fileSystem) reuseDaemon(ctx context.Context, d *daemon, image *Image) (string, error) {
 	if err := f.checkDaemonHealth(ctx, d); err != nil {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("check daemon %s: %w", d.metadata.Unit, ctx.Err())
@@ -226,6 +227,50 @@ func (f *fileSystem) reuseDaemon(ctx context.Context, d *daemon) (string, error)
 		// Only the class reaches containerd: a hung API's timeout would
 		// otherwise resolve to DeadlineExceeded.
 		return "", fmt.Errorf("daemon %s is not ready: %v: %w", d.metadata.Unit, err, errdefs.ErrUnavailable) //nolint:errorlint // the cause is named, only the class is wrapped
+	}
+
+	metadata, err := f.store.GetDaemon(d.metadata.ChainID)
+	if err != nil && !errdefs.IsNotFound(err) {
+		return "", fmt.Errorf("get daemon metadata %s: %w", d.metadata.Unit, err)
+	}
+
+	if metadata != nil && metadata.State == store.DaemonStateRunning {
+		return d.metadata.Mountpoint, nil
+	}
+
+	if metadata == nil {
+		ref, err := registry.ParseReference(image.Ref)
+		if err != nil {
+			return "", err
+		}
+
+		layer, err := NewBootstrapLayer(image.SnapshotFSDir)
+		if err != nil {
+			return "", err
+		}
+
+		blobs, err := layer.Blobs()
+		if err != nil {
+			return "", err
+		}
+
+		metadata = d.metadata
+		metadata.ImageRef = ref.Name
+		metadata.Blobs = blobs
+		metadata.CreatedAt = time.Now().UTC()
+	}
+
+	daemonResp, err := f.newDaemonClient(d.metadata.SocketPath).GetDaemon(ctx)
+	if err != nil {
+		return "", fmt.Errorf("get daemon %s: %w", d.metadata.Unit, err)
+	}
+
+	metadata.State = store.DaemonStateRunning
+	metadata.Version = daemonResp.Version
+	metadata.Capabilities = daemonResp.Capabilities
+	log.G(ctx).WithFields(log.Fields{"unit": d.metadata.Unit, "version": daemonResp.Version, "git_commit": daemonResp.GitCommit, "capabilities": daemonResp.Capabilities}).Info("got daemon")
+	if err := f.store.PutDaemon(metadata); err != nil {
+		return "", fmt.Errorf("record daemon: %w", err)
 	}
 
 	return d.metadata.Mountpoint, nil
