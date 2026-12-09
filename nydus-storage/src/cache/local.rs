@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::Range;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -26,6 +26,9 @@ use super::{
     write_failure_reason, BlobCache, CacheOptions, CacheWriteFailure, ChunkGroupBuffers,
     ChunkGroupReader,
 };
+
+const PREFETCH_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_PREFETCH_LOCK_REOPENS: usize = 8;
 
 #[derive(Clone)]
 enum FlightResult {
@@ -1028,39 +1031,64 @@ impl BlobCache for LocalBlobCache {
         Ok(())
     }
 
-    /// Acquire the per-blob cross-process prefetch lock, blocking (in 1s
-    /// polls) while another process holds it. Modeled after the nydus blob
-    /// prefetcher: locking failures degrade to prefetching without the lock
-    /// rather than failing the prefetch, and the guard is released when the
-    /// returned file is dropped — including on process death, so a crashed
-    /// owner's lock is taken over and the group-map-driven skip logic resumes
-    /// where it left off.
-    fn prefetch_lock(&self) -> Option<File> {
-        let file = match OpenOptions::new()
+    /// Acquire the per-blob cross-process prefetch lock, blocking (in 200ms
+    /// polls, bounded by `deadline` when set) while another process holds it
+    /// and reopening if cache GC unlinked the inode before `flock` completed.
+    /// Modeled after the nydus blob prefetcher and systemd's lockfile helper:
+    /// locking failures degrade to prefetching without the lock rather than
+    /// failing the prefetch, and the guard is released when the returned file
+    /// is dropped — including on process death, so a crashed owner's lock is
+    /// taken over and the group-map-driven skip logic resumes where it left off.
+    fn prefetch_lock(&self, deadline: Option<Instant>) -> Option<File> {
+        let open_lock = || match OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&self.prefetch_lock_path)
         {
-            Ok(file) => file,
+            Ok(file) => Some(file),
             Err(err) => {
                 warn!(
                     "failed to open prefetch lock {}: {err} (prefetching without cross-process lock)",
                     self.prefetch_lock_path.display()
                 );
-                return None;
+                None
             }
         };
 
+        let mut file = open_lock()?;
         let mut contention_logged = false;
-        let start = Instant::now();
+        let mut reopens = 0usize;
         loop {
+            // SAFETY: file owns a valid open descriptor for the duration of flock.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
-                if contention_logged {
-                    info!("acquired prefetch lock for blob {}", self.blob_index);
+                let linked = file
+                    .metadata()
+                    .and_then(|locked| {
+                        let current = fs::symlink_metadata(&self.prefetch_lock_path)?;
+                        Ok(locked.dev() == current.dev() && locked.ino() == current.ino())
+                    })
+                    .unwrap_or(false);
+                if linked {
+                    if contention_logged {
+                        info!("acquired prefetch lock for blob {}", self.blob_index);
+                    }
+                    return Some(file);
                 }
-                return Some(file);
+
+                reopens += 1;
+                if reopens > MAX_PREFETCH_LOCK_REOPENS {
+                    warn!(
+                        "prefetch lock {} was unlinked repeatedly (prefetching without cross-process lock)",
+                        self.prefetch_lock_path.display()
+                    );
+                    return None;
+                }
+                file = open_lock()?;
+                continue;
             }
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
@@ -1077,10 +1105,20 @@ impl BlobCache for LocalBlobCache {
             if self.chunk_group_map.latch_all_ready() {
                 return None;
             }
-            if start.elapsed() >= Duration::from_secs(2) {
-                warn!("prefetch lock timeout; prefetching without cross-process lock");
-                return None;
-            }
+            let sleep_duration = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        warn!(
+                            "prefetch lock deadline reached for blob {}; aborting lock wait",
+                            self.blob_index
+                        );
+                        return None;
+                    }
+                    PREFETCH_LOCK_POLL_INTERVAL.min(remaining)
+                }
+                None => PREFETCH_LOCK_POLL_INTERVAL,
+            };
             if !contention_logged {
                 info!(
                     "prefetch lock for blob {} is held by another process (waiting)",
@@ -1088,7 +1126,7 @@ impl BlobCache for LocalBlobCache {
                 );
                 contention_logged = true;
             }
-            std::thread::sleep(Duration::from_secs(1));
+            thread::sleep(sleep_duration);
         }
     }
 
@@ -2433,18 +2471,20 @@ mod tests {
         )
         .unwrap();
 
-        let guard = owner.prefetch_lock().expect("first handle takes the lock");
+        let guard = owner
+            .prefetch_lock(None)
+            .expect("first handle takes the lock");
 
         // The owner finished all groups: the contender must give up on the
         // lock (returning None) instead of waiting, since the shared group map
         // already reports everything ready.
         owner.chunk_group_map.set_ready(0).unwrap();
-        assert!(waiter.prefetch_lock().is_none());
+        assert!(waiter.prefetch_lock(None).is_none());
         assert!(waiter.is_chunk_group_ready(0));
 
         // Once the owner releases the lock, it is acquirable again.
         drop(guard);
-        assert!(waiter.prefetch_lock().is_some());
+        assert!(waiter.prefetch_lock(None).is_some());
     }
 
     #[test]
@@ -2475,7 +2515,7 @@ mod tests {
         // locking must degrade to None instead of failing or hanging, and the
         // blob must still be readable.
         fs::create_dir(&cached.prefetch_lock_path).unwrap();
-        assert!(cached.prefetch_lock().is_none());
+        assert!(cached.prefetch_lock(None).is_none());
         let mut buf = vec![0u8; 512];
         cached.read_at(0, &mut buf).unwrap();
         assert_eq!(buf, payload[..512]);
@@ -2562,7 +2602,7 @@ mod tests {
         // Another instance holds the prefetch lock; the on-demand read path
         // must proceed immediately (fetch the cold group itself) rather than
         // queueing behind the lock.
-        let _guard = owner.prefetch_lock().expect("owner takes the lock");
+        let _guard = owner.prefetch_lock(None).expect("owner takes the lock");
         let mut buf = vec![0u8; 1024];
         reader.read_at(0, &mut buf).unwrap();
         assert_eq!(buf, payload[..1024]);
@@ -2594,7 +2634,7 @@ mod tests {
         );
 
         // The "owner" instance prefetches everything from the backend.
-        let guard = first.prefetch_lock();
+        let guard = first.prefetch_lock(None);
         first.prefetch_all(1, None).unwrap();
         let after_owner = backend.reads();
         assert!(after_owner > 0, "owner must stream from the backend");
@@ -2602,7 +2642,7 @@ mod tests {
         // While the owner still holds the lock, a contending instance sees
         // every group ready through the shared group map and gives up on the
         // lock (None) instead of waiting.
-        assert!(second.prefetch_lock().is_none());
+        assert!(second.prefetch_lock(None).is_none());
         drop(guard);
 
         // Repeating the prefetch afterwards issues zero backend reads: every
@@ -2615,6 +2655,89 @@ mod tests {
         second.read_at(0, &mut buf).unwrap();
         assert_eq!(buf, payload);
         assert_eq!(backend.reads(), after_owner);
+    }
+
+    #[test]
+    fn prefetch_lock_respects_deadline_when_owner_stays_busy() {
+        let backend_dir = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let payload = vec![0x33u8; 4096];
+        let meta = single_chunk_group(&payload);
+        let full_blob_id = FullBlob::new(&payload)
+            .with_blob_metadata(&meta)
+            .with_blob_metadata_file()
+            .save_in(backend_dir.path());
+
+        let backend: Arc<dyn Backend> = Arc::new(Local::new(
+            backend_dir.path().to_path_buf(),
+            Arc::new(Metrics::new()),
+        ));
+        let owner = LocalBlobCache::open(
+            full_blob_id,
+            1,
+            cache_dir.path(),
+            backend.clone(),
+            CacheOptions::default(),
+        )
+        .unwrap();
+        let waiter = LocalBlobCache::open(
+            full_blob_id,
+            1,
+            cache_dir.path(),
+            backend,
+            CacheOptions::default(),
+        )
+        .unwrap();
+
+        let _guard = owner.prefetch_lock(None).expect("owner takes the lock");
+        let deadline = Instant::now() + Duration::from_millis(50);
+        assert!(waiter.prefetch_lock(Some(deadline)).is_none());
+        assert!(Instant::now() >= deadline);
+    }
+
+    #[test]
+    fn prefetch_lock_reopens_when_lock_file_is_unlinked_concurrently() {
+        let backend_dir = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let payload = vec![0x66u8; 4096];
+        let meta = single_chunk_group(&payload);
+        let full_blob_id = FullBlob::new(&payload)
+            .with_blob_metadata(&meta)
+            .with_blob_metadata_file()
+            .save_in(backend_dir.path());
+
+        let backend: Arc<dyn Backend> = Arc::new(Local::new(
+            backend_dir.path().to_path_buf(),
+            Arc::new(Metrics::new()),
+        ));
+        let first = LocalBlobCache::open(
+            full_blob_id,
+            1,
+            cache_dir.path(),
+            backend.clone(),
+            CacheOptions::default(),
+        )
+        .unwrap();
+        let second = LocalBlobCache::open(
+            full_blob_id,
+            1,
+            cache_dir.path(),
+            backend,
+            CacheOptions::default(),
+        )
+        .unwrap();
+
+        let guard = first.prefetch_lock(None).expect("first takes the lock");
+        fs::remove_file(&first.prefetch_lock_path).unwrap();
+        drop(guard);
+
+        let new_guard = second
+            .prefetch_lock(None)
+            .expect("second recreates and locks linked inode");
+        assert!(new_guard.metadata().unwrap().nlink() > 0);
+        assert!(first
+            .prefetch_lock(Some(Instant::now() + Duration::from_millis(20)))
+            .is_none());
     }
 
     #[test]

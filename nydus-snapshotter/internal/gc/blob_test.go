@@ -73,8 +73,7 @@ func TestBlob_addFile(t *testing.T) {
 			}
 
 			b := &blob{id: "a"}
-			b.addFile(path, tc.info(t, path))
-			assert.Equal(t, []string{path}, b.files)
+			b.addFile(tc.info(t, path))
 			tc.expect(t, b)
 		})
 	}

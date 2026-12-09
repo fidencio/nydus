@@ -388,8 +388,7 @@ func TestGC_evictBatch(t *testing.T) {
 				defer f.Close()
 				assert.NoError(unix.Flock(int(f.Fd()), unix.LOCK_EX))
 
-				b := &blob{id: "a", files: []string{lock}}
-				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: b, reason: metrics.EvictionReasonOrphan}})
+				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
 				assert.NoError(err)
 				assert.Empty(evicted)
 				assert.FileExists(lock)
@@ -402,25 +401,48 @@ func TestGC_evictBatch(t *testing.T) {
 				lock := filepath.Join(dir, "a.prefetch.lock")
 				assert.NoError(os.WriteFile(lock, nil, 0o644))
 
-				b := &blob{id: "a", files: []string{lock}}
-				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: b, reason: metrics.EvictionReasonOrphan}})
+				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
 				assert.NoError(err)
 				assert.Equal([]string{"a"}, evicted)
 				assert.NoFileExists(lock)
 			},
 		},
 		{
-			name: "evict blob without a prefetch lock",
+			name: "evict blob without a prefetch lock and remove newly created sidecars",
 			expect: func(t *testing.T, g *gc, dir string) {
 				assert := assert.New(t)
 				data := filepath.Join(dir, "a.blob.data")
+				groupMap := filepath.Join(dir, "a.group.map")
 				assert.NoError(os.WriteFile(data, nil, 0o644))
+				assert.NoError(os.WriteFile(groupMap, nil, 0o644))
 
-				b := &blob{id: "a", files: []string{data, filepath.Join(dir, "a.blob.meta")}}
-				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: b, reason: metrics.EvictionReasonOrphan}})
+				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
 				assert.NoError(err)
 				assert.Equal([]string{"a"}, evicted)
 				assert.NoFileExists(data)
+				assert.NoFileExists(groupMap)
+				assert.NoFileExists(filepath.Join(dir, "a.prefetch.lock"))
+			},
+		},
+		{
+			name: "evict blob when held lock belongs to an unlinked inode",
+			expect: func(t *testing.T, g *gc, dir string) {
+				assert := assert.New(t)
+				lock := filepath.Join(dir, "a.prefetch.lock")
+				data := filepath.Join(dir, "a.blob.data")
+				assert.NoError(os.WriteFile(lock, nil, 0o600))
+				assert.NoError(os.WriteFile(data, nil, 0o644))
+				stale, err := os.Open(lock)
+				assert.NoError(err)
+				defer stale.Close()
+				assert.NoError(unix.Flock(int(stale.Fd()), unix.LOCK_EX))
+				assert.NoError(os.Remove(lock))
+
+				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
+				assert.NoError(err)
+				assert.Equal([]string{"a"}, evicted)
+				assert.NoFileExists(data)
+				assert.NoFileExists(lock)
 			},
 		},
 		{
@@ -431,8 +453,7 @@ func TestGC_evictBatch(t *testing.T) {
 				assert.NoError(os.WriteFile(data, nil, 0o644))
 				g.dir = data
 
-				b := &blob{id: "a", files: []string{data}}
-				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: b, reason: metrics.EvictionReasonOrphan}})
+				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
 				assert.NoError(err)
 				assert.Empty(evicted)
 				assert.FileExists(data)
@@ -446,8 +467,7 @@ func TestGC_evictBatch(t *testing.T) {
 				assert.NoError(os.MkdirAll(filepath.Join(data, "child"), 0o755))
 				assert.NoError(os.Chtimes(data, mockOld, mockOld))
 
-				b := &blob{id: "a", files: []string{data}}
-				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: b, reason: metrics.EvictionReasonOrphan}})
+				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
 				assert.NoError(err)
 				assert.Empty(evicted)
 				assert.DirExists(data)

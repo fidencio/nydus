@@ -250,7 +250,7 @@ func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 			blobsByID[id] = &blob{id: id}
 		}
 
-		blobsByID[id].addFile(path, info)
+		blobsByID[id].addFile(info)
 	}
 
 	// Fill each blob's accessTime and sort by ID for deterministic ordering.
@@ -400,16 +400,13 @@ func (g *gc) evictBatch(ctx context.Context, batch []eviction) ([]string, error)
 		}
 
 		var removeErr error
-		for _, file := range target.blob.files {
-			if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+		for _, suffix := range blobSuffixes {
+			if err := os.Remove(filepath.Join(g.dir, target.blob.id+suffix)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				removeErr = err
 				break
 			}
 		}
-
-		if lockFile != nil {
-			lockFile.Close()
-		}
+		lockFile.Close()
 
 		if removeErr != nil {
 			logger.WithError(removeErr).Warn("evict blob")

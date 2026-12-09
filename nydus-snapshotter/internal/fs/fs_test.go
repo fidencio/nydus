@@ -1467,11 +1467,12 @@ func TestFileSystem_ReconcileDaemonsConcurrent(t *testing.T) {
 
 func TestFileSystem_ListRunningBlobs(t *testing.T) {
 	tests := []struct {
-		name    string
-		records []*store.Daemon
-		closed  bool
-		mock    func(m *systemdmocks.MockSystemdMockRecorder)
-		expect  func(t *testing.T, blobs map[string]struct{}, err error)
+		name         string
+		records      []*store.Daemon
+		preheatBlobs []string
+		closed       bool
+		mock         func(m *systemdmocks.MockSystemdMockRecorder)
+		expect       func(t *testing.T, blobs map[string]struct{}, err error)
 	}{
 		{
 			name:    "blobs of every recorded daemon",
@@ -1483,6 +1484,19 @@ func TestFileSystem_ListRunningBlobs(t *testing.T) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.Equal(map[string]struct{}{"aaaa": {}, "bbbb": {}}, blobs)
+			},
+		},
+		{
+			name:         "blobs of recorded daemons and active preheats",
+			records:      []*store.Daemon{{ChainID: mockChainID, Unit: mockUnit, Blobs: []string{"aaaa"}}},
+			preheatBlobs: []string{"bbbb", "cccc"},
+			mock: func(m *systemdmocks.MockSystemdMockRecorder) {
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
+			},
+			expect: func(t *testing.T, blobs map[string]struct{}, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Equal(map[string]struct{}{"aaaa": {}, "bbbb": {}, "cccc": {}}, blobs)
 			},
 		},
 		{
@@ -1585,6 +1599,10 @@ func TestFileSystem_ListRunningBlobs(t *testing.T) {
 				daemonLocker:    kmutex.New(),
 			}
 			f.cfg.Store(cfg)
+			f.preheater = newPreheater(f, cfg.Preheat.MaxConcurrentImages)
+			if len(tc.preheatBlobs) > 0 {
+				f.preheater.jobs[daemonID(mockOtherID)] = &Preheat{blobIDs: tc.preheatBlobs}
+			}
 
 			for _, record := range tc.records {
 				assert.NoError(t, f.store.PutDaemon(record))

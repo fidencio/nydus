@@ -83,9 +83,9 @@ type FileSystem interface {
 	// deferred cgroup limits.
 	ReconcileDaemons(ctx context.Context, listUsedImages ListUsedImagesFunc) error
 
-	// ListRunningBlobs returns the IDs of the blobs every recorded daemon
-	// references. It fails while a daemon runs without metadata, because
-	// that daemon's blobs are unknown.
+	// ListRunningBlobs returns the IDs of the blobs every recorded daemon or
+	// active preheat references. It fails while a daemon runs without metadata,
+	// because that daemon's blobs are unknown.
 	ListRunningBlobs(ctx context.Context) (map[string]struct{}, error)
 
 	// ReloadConfig switches to a reloaded config: its cgroup limits apply now,
@@ -471,9 +471,9 @@ func (f *fileSystem) ReconcileDaemons(ctx context.Context, listUsedImages ListUs
 	return errors.Join(append(errs, ctx.Err())...)
 }
 
-// ListRunningBlobs returns the IDs of the blobs every recorded daemon
-// references. It fails while a daemon runs without metadata, because that
-// daemon's blobs are unknown.
+// ListRunningBlobs returns the IDs of the blobs every recorded daemon or
+// active preheat references. It fails while a daemon runs without metadata,
+// because that daemon's blobs are unknown.
 func (f *fileSystem) ListRunningBlobs(ctx context.Context) (map[string]struct{}, error) {
 	// A start records its daemon before its unit and a release deletes the
 	// record after the unit, so the records hold the blobs of every daemon
@@ -490,6 +490,10 @@ func (f *fileSystem) ListRunningBlobs(ctx context.Context) (map[string]struct{},
 		for _, blob := range daemon.Blobs {
 			blobs[blob] = struct{}{}
 		}
+	}
+
+	for _, blob := range f.preheater.listRunningBlobs() {
+		blobs[blob] = struct{}{}
 	}
 
 	// A daemon running without metadata, as after nydusd.db was lost, reads

@@ -196,6 +196,7 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 					return writeMockPreheatState(f.cfg.Load().PreheatRuntimeDir(mockID), mockPreheatRunning)
 				}).Times(1)
 				m.ActiveState(gomock.Any(), mockPreheatUnit).Return(systemd.ActiveStateActive, nil).AnyTimes()
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
@@ -206,6 +207,10 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 				}, time.Second, time.Millisecond)
 				first, err := f.StatPreheat(mockChainID)
 				assert.NoError(err)
+
+				runningBlobs, err := f.ListRunningBlobs(t.Context())
+				assert.NoError(err)
+				assert.Equal(map[string]struct{}{mockBlobID: {}}, runningBlobs)
 
 				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatToken))
 				second, err := f.StatPreheat(mockChainID)
@@ -474,7 +479,9 @@ func TestPreheater_startJob(t *testing.T) {
 				ref, err := registry.ParseReference(image.Ref)
 				assert.NoError(err)
 
-				assert.NoError(f.preheater.startJob(t.Context(), cfg, daemonID(mockID), image, ref, mockPreheatCredential, dir))
+				job := &Preheat{}
+				assert.NoError(f.preheater.startJob(t.Context(), cfg, daemonID(mockID), image, ref, mockPreheatCredential, dir, job))
+				assert.Equal([]string{mockBlobID}, job.blobIDs)
 				assert.FileExists(filepath.Join(cfg.CacheDir(), mockBlobID+config.CacheBlobMetaSuffix))
 
 				rendered, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
@@ -515,7 +522,7 @@ func TestPreheater_startJob(t *testing.T) {
 				ref, err := registry.ParseReference(image.Ref)
 				assert.NoError(err)
 
-				assert.NoError(f.preheater.startJob(t.Context(), cfg, daemonID(mockID), image, ref, mockPreheatToken, dir))
+				assert.NoError(f.preheater.startJob(t.Context(), cfg, daemonID(mockID), image, ref, mockPreheatToken, dir, &Preheat{}))
 				rendered, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
 				assert.NoError(err)
 				assert.Contains(string(rendered), "registry_token: token")

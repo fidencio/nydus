@@ -197,13 +197,14 @@ pub trait BlobCache: Send + Sync {
         ))
     }
 
-    /// Acquire the cross-process prefetch lock for this blob, blocking until
-    /// the lock is held. Returns the lock guard (released on drop / process
-    /// exit), or `None` when locking is unavailable or unnecessary — in both
-    /// cases the caller proceeds with the prefetch, merely without the
-    /// cross-process dedup guarantee. Only the blob-level prefetch path takes
-    /// this lock; on-demand reads never wait on it.
-    fn prefetch_lock(&self) -> Option<std::fs::File> {
+    /// Acquire the cross-process prefetch lock for this blob, blocking (up to
+    /// `deadline` when set) until the lock is held. Returns the lock guard
+    /// (released on drop / process exit), or `None` when locking is
+    /// unavailable, unnecessary or past `deadline` — in which case the caller
+    /// proceeds with the prefetch (and hits `deadline` immediately when
+    /// expired). Only the blob-level prefetch path takes this lock; on-demand
+    /// reads never wait on it.
+    fn prefetch_lock(&self, _deadline: Option<std::time::Instant>) -> Option<std::fs::File> {
         None
     }
 

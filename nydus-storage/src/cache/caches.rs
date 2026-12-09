@@ -340,7 +340,7 @@ impl BlobCaches {
         // group map. On-demand reads never pass through here, so they are
         // never delayed by the lock. Held (via the guard's file descriptor)
         // until this function returns.
-        let _prefetch_lock = cache.prefetch_lock();
+        let _prefetch_lock = cache.prefetch_lock(deadline);
         if !cache.is_ondemand() {
             return cache.prefetch_all(workers, deadline);
         }

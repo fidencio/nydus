@@ -123,6 +123,10 @@ type Preheat struct {
 
 	// UpdatedAt is when the preheat last changed.
 	UpdatedAt time.Time `json:"updated_at"`
+
+	// blobIDs are the hex blob IDs protected from cache GC while active,
+	// cleared once the outcome is persisted in the store.
+	blobIDs []string
 }
 
 // expired reports whether a finished preheat is older than preheatRetention.
@@ -138,17 +142,17 @@ type preheater struct {
 	// maxConcurrent is the maximum number of images preheated at once.
 	maxConcurrent int
 
+	// ctx is canceled by close to stop every active preheat goroutine.
+	ctx context.Context
+
+	// cancel cancels ctx when close is called.
+	cancel context.CancelFunc
+
 	// wg waits for active preheat goroutines when close is called.
 	wg sync.WaitGroup
 
-	// mu guards closed, cancels and jobs, and serializes close with wg.Go.
+	// mu guards jobs and serializes close with wg.Go.
 	mu sync.Mutex
-
-	// closed reports whether close has been called.
-	closed bool
-
-	// cancels holds the cancel function of every active preheat job.
-	cancels map[*Preheat]context.CancelFunc
 
 	// jobs holds every active and retained finished preheat by image.
 	jobs map[daemonID]*Preheat
@@ -157,10 +161,12 @@ type preheater struct {
 // newPreheater returns a preheater running at most maxConcurrent preheats at
 // once.
 func newPreheater(fs *fileSystem, maxConcurrent int) *preheater {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &preheater{
 		fs:            fs,
 		maxConcurrent: max(1, maxConcurrent),
-		cancels:       make(map[*Preheat]context.CancelFunc),
+		ctx:           ctx,
+		cancel:        cancel,
 		jobs:          make(map[daemonID]*Preheat),
 	}
 }
@@ -191,7 +197,7 @@ func (p *preheater) PreheatImage(ctx context.Context, image *Image, credential *
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.closed {
+	if p.ctx.Err() != nil {
 		return fmt.Errorf("preheater is stopping: %w", errdefs.ErrUnavailable)
 	}
 
@@ -221,19 +227,18 @@ func (p *preheater) PreheatImage(ctx context.Context, image *Image, credential *
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	jobCtx, cancel := context.WithCancel(context.Background())
 	p.jobs[id] = job
-	p.cancels[job] = cancel
+
 	p.wg.Go(func() {
 		defer func() {
-			cancel()
 			p.mu.Lock()
-			delete(p.cancels, job)
+			job.blobIDs = nil
 			p.mu.Unlock()
 		}()
 
-		p.runJob(jobCtx, id, image, ref, credential, job)
+		p.runJob(p.ctx, id, image, ref, credential, job)
 	})
+
 	return nil
 }
 
@@ -295,9 +300,26 @@ func (p *preheater) getJob(id daemonID) *Preheat {
 		return nil
 	}
 
-	copiedJob := *job
-	copiedJob.Blobs = slices.Clone(job.Blobs)
-	return &copiedJob
+	return &Preheat{
+		State:       job.State,
+		Blobs:       slices.Clone(job.Blobs),
+		Description: job.Description,
+		CreatedAt:   job.CreatedAt,
+		UpdatedAt:   job.UpdatedAt,
+	}
+}
+
+// listRunningBlobs returns the blob IDs of every active preheat.
+func (p *preheater) listRunningBlobs() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var blobs []string
+	for _, job := range p.jobs {
+		blobs = append(blobs, job.blobIDs...)
+	}
+
+	return blobs
 }
 
 // cleanupStale stops any preheat units a previous run left behind and removes
@@ -352,11 +374,7 @@ func (p *preheater) cleanupStale(ctx context.Context) {
 // close rejects new preheats, cancels active ones and waits for them to exit.
 func (p *preheater) close() {
 	p.mu.Lock()
-	p.closed = true
-	for _, cancel := range p.cancels {
-		cancel()
-	}
-	clear(p.cancels)
+	p.cancel()
 	p.mu.Unlock()
 
 	p.wg.Wait()
@@ -367,7 +385,7 @@ func (p *preheater) close() {
 func (p *preheater) runJob(ctx context.Context, id daemonID, image *Image, ref *registry.Reference, credential *PreheatCredential, job *Preheat) {
 	cfg := p.fs.cfg.Load()
 	dir := cfg.PreheatRuntimeDir(string(id))
-	if err := p.startJob(ctx, cfg, id, image, ref, credential, dir); err != nil {
+	if err := p.startJob(ctx, cfg, id, image, ref, credential, dir, job); err != nil {
 		if ctx.Err() != nil {
 			if removeErr := os.RemoveAll(dir); removeErr != nil {
 				log.G(ctx).WithError(removeErr).WithField("path", dir).Error("remove preheat directory")
@@ -414,7 +432,7 @@ func (p *preheater) runJob(ctx context.Context, id daemonID, image *Image, ref *
 //	[3] render config (with credential) & start transient unit (Type=exec)
 //	    Save               ─▶ <runtime_dir>/preheat/<chainID>/config.yaml
 //	    StartTransientUnit ─▶ nydusd-preheat-<chainID>.service
-func (p *preheater) startJob(ctx context.Context, cfg *config.Config, id daemonID, image *Image, ref *registry.Reference, credential *PreheatCredential, dir string) error {
+func (p *preheater) startJob(ctx context.Context, cfg *config.Config, id daemonID, image *Image, ref *registry.Reference, credential *PreheatCredential, dir string, job *Preheat) error {
 	if err := os.RemoveAll(dir); err != nil {
 		return fmt.Errorf("remove %s: %w", dir, err)
 	}
@@ -433,7 +451,7 @@ func (p *preheater) startJob(ctx context.Context, cfg *config.Config, id daemonI
 		return err
 	}
 
-	if err := p.linkBlobMetasToCache(cfg, layer, blobs); err != nil {
+	if err := p.linkBlobMetasToCache(cfg, layer, blobs, job); err != nil {
 		return err
 	}
 
@@ -471,13 +489,22 @@ func (p *preheater) startJob(ctx context.Context, cfg *config.Config, id daemonI
 	return nil
 }
 
-// linkBlobMetasToCache links the layer's blob metas into the cache under
-// gcLock so cache GC does not race with linking them.
-func (p *preheater) linkBlobMetasToCache(cfg *config.Config, layer *BootstrapLayer, blobs []string) error {
+// linkBlobMetasToCache links the layer's blob metas into the cache and records
+// the job's blob IDs under gcLock, so cache GC never evicts them while the
+// preheat runs.
+func (p *preheater) linkBlobMetasToCache(cfg *config.Config, layer *BootstrapLayer, blobs []string, job *Preheat) error {
 	p.fs.gcLock.Lock()
 	defer p.fs.gcLock.Unlock()
 
-	return layer.linkBlobMetasTo(cfg.CacheDir(), blobs)
+	if err := layer.linkBlobMetasTo(cfg.CacheDir(), blobs); err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	job.blobIDs = blobs
+	p.mu.Unlock()
+
+	return nil
 }
 
 // preheatUnit returns the transient unit running a preheat. It runs in the
@@ -557,6 +584,7 @@ func (p *preheater) finishJob(ctx context.Context, id daemonID, job *Preheat, di
 	job.Blobs = result.Blobs
 	job.Description = result.Description
 	job.UpdatedAt = result.UpdatedAt
+	job.blobIDs = nil
 	p.mu.Unlock()
 
 	metrics.PreheatCount.Inc()
