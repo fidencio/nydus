@@ -9,6 +9,7 @@ package snapshot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,6 +146,78 @@ func TestSnapshotter_Prepare(t *testing.T) {
 
 				_, err = sn.Stat(ctx, "default/2/extract-2 "+mockBlobChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
+
+				entries, err := os.ReadDir(sn.(*snapshotter).snapshotsDir())
+				assert.NoError(err)
+				assert.Len(entries, 1)
+			},
+		},
+		{
+			name: "commit nydus data layer above namespaced parents across namespaces",
+			expect: func(t *testing.T, sn Snapshotter) {
+				assert := assert.New(t)
+				ctx := t.Context()
+				ociChainID := "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+				ociLabels := snapshots.WithLabels(map[string]string{labelSnapshotRef: ociChainID})
+
+				_, err := sn.Prepare(ctx, "k8s.io/1/extract-1 "+ociChainID, "", ociLabels)
+				assert.NoError(err)
+				assert.NoError(sn.Commit(ctx, "k8s.io/2/"+ociChainID, "k8s.io/1/extract-1 "+ociChainID, ociLabels))
+
+				_, err = sn.Prepare(ctx, "default/1/extract-1 "+ociChainID, "", ociLabels)
+				assert.NoError(err)
+				assert.NoError(sn.Commit(ctx, "default/2/"+ociChainID, "default/1/extract-1 "+ociChainID, ociLabels))
+
+				_, err = sn.Prepare(ctx, "k8s.io/3/extract-2 "+mockBlobChainID, "k8s.io/2/"+ociChainID, snapshots.WithLabels(mockBlobLabels))
+				assert.ErrorIs(err, errdefs.ErrAlreadyExists)
+				_, err = sn.Prepare(ctx, "default/3/extract-2 "+mockBlobChainID, "default/2/"+ociChainID, snapshots.WithLabels(mockBlobLabels))
+				assert.ErrorIs(err, errdefs.ErrAlreadyExists)
+				_, err = sn.Prepare(ctx, "default/4/extract-3 "+mockBlobChainID, "default/2/"+ociChainID, snapshots.WithLabels(mockBlobLabels))
+				assert.ErrorIs(err, errdefs.ErrAlreadyExists)
+
+				for _, bparent := range []string{"k8s.io/2/" + ociChainID, "default/2/" + ociChainID} {
+					var matched []snapshots.Info
+					filter := fmt.Sprintf(`labels.%q==%s,parent==%q`, labelSnapshotRef, mockBlobChainID, bparent)
+					assert.NoError(sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error {
+						if info.Kind == snapshots.KindCommitted {
+							matched = append(matched, info)
+						}
+
+						return nil
+					}, filter))
+					assert.Len(matched, 1)
+					assert.Equal(bparent, matched[0].Parent)
+					assert.Equal(mockBlobChainID, matched[0].Labels[labelSnapshotRef])
+				}
+
+				entries, err := os.ReadDir(sn.(*snapshotter).snapshotsDir())
+				assert.NoError(err)
+				assert.Len(entries, 4)
+			},
+		},
+		{
+			name: "reject incompatible remote snapshot collision and remove active directory",
+			expect: func(t *testing.T, sn Snapshotter) {
+				assert := assert.New(t)
+				ctx := t.Context()
+				ociChainID := "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+				ociLabels := snapshots.WithLabels(map[string]string{labelSnapshotRef: ociChainID})
+
+				_, err := sn.Prepare(ctx, "k8s.io/1/extract-1 "+ociChainID, "", ociLabels)
+				assert.NoError(err)
+				assert.NoError(sn.Commit(ctx, "k8s.io/2/"+ociChainID, "k8s.io/1/extract-1 "+ociChainID, ociLabels))
+
+				forgedLabels := map[string]string{
+					labelSnapshotRef: ociChainID,
+					labelNydusBlob:   labelTrue,
+				}
+				_, err = sn.Prepare(ctx, "k8s.io/3/extract-2 "+ociChainID, "k8s.io/2/"+ociChainID, snapshots.WithLabels(forgedLabels))
+				assert.ErrorIs(err, errdefs.ErrFailedPrecondition)
+				assert.NotErrorIs(err, errdefs.ErrAlreadyExists)
+
+				entries, err := os.ReadDir(sn.(*snapshotter).snapshotsDir())
+				assert.NoError(err)
+				assert.Len(entries, 1)
 			},
 		},
 		{

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -537,32 +538,75 @@ func (s *snapshotter) Close() error {
 //
 // Steps:
 //
-//	[1] create empty active snapshot (createSnapshot)
+//	[1] fast-path check (hasRemoteSnapshot)
+//	    Stat v1/snapshots/<name> in metadata.db ─▶ ErrAlreadyExists if committed
+//	    with matching parent and snapshot.ref (0 write txs, 0 directories)
+//
+//	[2] create empty active snapshot (createSnapshot)
 //	    mkdir  <root_dir>/snapshots/<id>/{fs,work}
 //	    insert v1/snapshots/<key> (KindActive) in metadata.db
 //
-//	[2] commit immediately under target chain ID (remove active key on failure)
-//	    Commit: v1/snapshots/<key> ─▶ v1/snapshots/<target> (KindCommitted) in metadata.db
+//	[3] commit immediately under name (remove active key and dir on failure)
+//	    Commit: v1/snapshots/<key> ─▶ v1/snapshots/<name> (KindCommitted) in metadata.db
 //
-//	[3] return ErrAlreadyExists so containerd skips downloading the Nydus Data Layer
+//	[4] return ErrAlreadyExists so containerd skips downloading the Nydus Data Layer
 func (s *snapshotter) prepareRemoteSnapshot(ctx context.Context, key, parent, target string, opts []snapshots.Opt) error {
-	if _, _, err := s.createSnapshot(ctx, snapshots.KindActive, key, parent, opts); err != nil {
+	name := s.remoteSnapshotName(parent, target)
+	if s.hasRemoteSnapshot(ctx, name, parent, target) {
+		return fmt.Errorf("target snapshot %q: %w", target, errdefs.ErrAlreadyExists)
+	}
+
+	snap, _, err := s.createSnapshot(ctx, snapshots.KindActive, key, parent, opts)
+	if err != nil {
 		return err
 	}
 
-	if err := s.Commit(ctx, target, key, opts...); err != nil {
-		// Drop the active snapshot of a failed commit, as when another
-		// namespace committed the same layer first.
-		if removeErr := s.Remove(ctx, key); removeErr != nil {
-			log.G(ctx).WithError(removeErr).WithField("key", key).Warn("remove snapshot whose commit failed")
+	if err := s.Commit(ctx, name, key, opts...); err != nil {
+		if err := s.Remove(ctx, key); err != nil {
+			log.G(ctx).WithError(err).WithField("key", key).Warn("remove snapshot whose commit failed")
+		} else if err := os.RemoveAll(filepath.Join(s.snapshotsDir(), snap.ID)); err != nil {
+			log.G(ctx).WithError(err).WithField("id", snap.ID).Warn("remove snapshot directory whose commit failed")
 		}
 
 		if !errdefs.IsAlreadyExists(err) {
 			return err
 		}
+
+		if !s.hasRemoteSnapshot(ctx, name, parent, target) {
+			return fmt.Errorf("commit remote snapshot %q: incompatible snapshot already exists: %w", name, errdefs.ErrFailedPrecondition)
+		}
 	}
 
 	return fmt.Errorf("target snapshot %q: %w", target, errdefs.ErrAlreadyExists)
+}
+
+// remoteSnapshotName returns the committed snapshot name for target above
+// parent. If parent has containerd's "<namespace>/<id>/" prefix (e.g. an
+// unpacked OCI base layer), that prefix is kept on target so each namespace
+// matches its own parent in containerd's Walk(snapshot.ref, parent).
+//
+// For target = "sha256:1111":
+//
+//	""                       ─▶ "sha256:1111"             pure Nydus (bottom layer)
+//	"sha256:0000"            ─▶ "sha256:1111"             pure Nydus (stacked layer)
+//	"k8s.io/2/sha256:aaaa"   ─▶ "k8s.io/2/sha256:1111"    OCI + Nydus (k8s.io)
+//	"default/7/sha256:aaaa"  ─▶ "default/7/sha256:1111"   OCI + Nydus (default)
+func (s *snapshotter) remoteSnapshotName(parent, target string) string {
+	if parts := strings.SplitN(parent, "/", 3); len(parts) == 3 {
+		return parts[0] + "/" + parts[1] + "/" + target
+	}
+
+	return target
+}
+
+// hasRemoteSnapshot reports whether name is already a committed snapshot for
+// target directly above parent.
+func (s *snapshotter) hasRemoteSnapshot(ctx context.Context, name, parent, target string) bool {
+	info, err := s.Stat(ctx, name)
+	return err == nil &&
+		info.Kind == snapshots.KindCommitted &&
+		info.Parent == parent &&
+		info.Labels[labelSnapshotRef] == target
 }
 
 // createSnapshot atomically creates a snapshot's on-disk directory and its
