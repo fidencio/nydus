@@ -189,14 +189,14 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 			},
 		},
 		{
-			name:    "keep the running preheat of the same image",
-			running: true,
+			name: "keep the running preheat of the same image and stop it on close",
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, f *fileSystem) {
 				m.StartTransientUnit(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, *systemd.Unit) error {
 					return writeMockPreheatState(f.cfg.Load().PreheatRuntimeDir(mockID), mockPreheatRunning)
 				}).Times(1)
 				m.ActiveState(gomock.Any(), mockPreheatUnit).Return(systemd.ActiveStateActive, nil).AnyTimes()
-				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(2)
+				m.StopUnit(gomock.Any(), mockPreheatUnit).Return(nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
@@ -218,6 +218,34 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 				assert.Equal(PreheatStateRunning, second.State)
 				assert.Equal(first.CreatedAt, second.CreatedAt)
 				assert.Equal(mockPreheatRunning.Blobs, second.Blobs)
+
+				f.Close()
+				assert.NoDirExists(f.cfg.Load().PreheatRuntimeDir(mockID))
+				runningBlobs, err = f.ListRunningBlobs(t.Context())
+				assert.NoError(err)
+				assert.Empty(runningBlobs)
+			},
+		},
+		{
+			name: "wipe credential and keep marker directory when stopping preheat on close fails",
+			mock: func(m *systemdmocks.MockSystemdMockRecorder, f *fileSystem) {
+				m.StartTransientUnit(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				m.ActiveState(gomock.Any(), mockPreheatUnit).Return(systemd.ActiveStateActive, nil).AnyTimes()
+				m.StopUnit(gomock.Any(), mockPreheatUnit).Return(errors.New("foo")).Times(1)
+			},
+			expect: func(t *testing.T, f *fileSystem, image *Image) {
+				assert := assert.New(t)
+				dir := f.cfg.Load().PreheatRuntimeDir(mockID)
+				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
+				assert.Eventually(func() bool {
+					preheat, err := f.StatPreheat(mockChainID)
+					return err == nil && preheat.State == PreheatStateRunning
+				}, time.Second, time.Millisecond)
+				assert.FileExists(filepath.Join(dir, "config.yaml"))
+
+				f.Close()
+				assert.NoFileExists(filepath.Join(dir, "config.yaml"))
+				assert.DirExists(dir)
 			},
 		},
 		{
@@ -744,6 +772,23 @@ func TestPreheater_cleanupStale(t *testing.T) {
 
 				f.preheater.cleanupStale(t.Context())
 				assert.NoDirExists(cfg.PreheatRuntimeDir(mockID))
+			},
+		},
+		{
+			name: "stop stale units when preheat directory cannot be read",
+			mock: func(m *systemdmocks.MockSystemdMockRecorder) {
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(map[string]systemd.ActiveState{
+					mockPreheatUnit: systemd.ActiveStateActive,
+				}, nil).Times(1)
+				m.StopUnit(gomock.Any(), mockPreheatUnit).Return(nil).Times(1)
+			},
+			expect: func(t *testing.T, f *fileSystem) {
+				assert := assert.New(t)
+				cfg := f.cfg.Load()
+				assert.NoError(os.MkdirAll(filepath.Dir(cfg.PreheatRuntimesDir()), 0o700))
+				assert.NoError(os.WriteFile(cfg.PreheatRuntimesDir(), nil, 0o600))
+
+				f.preheater.cleanupStale(t.Context())
 			},
 		},
 	}

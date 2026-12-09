@@ -336,11 +336,13 @@ func (p *preheater) listRunningBlobs() []string {
 func (p *preheater) cleanupStale(ctx context.Context) {
 	cfg := p.fs.cfg.Load()
 	entries, err := os.ReadDir(cfg.PreheatRuntimesDir())
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.G(ctx).WithError(err).Warn("read preheat directories")
-	}
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
 
-	if len(entries) == 0 {
+		log.G(ctx).WithError(err).Warn("read preheat directories")
+	} else if len(entries) == 0 {
 		return
 	}
 
@@ -387,10 +389,7 @@ func (p *preheater) runJob(ctx context.Context, id daemonID, image *Image, ref *
 	dir := cfg.PreheatRuntimeDir(string(id))
 	if err := p.startJob(ctx, cfg, id, image, ref, credential, dir, job); err != nil {
 		if ctx.Err() != nil {
-			if removeErr := os.RemoveAll(dir); removeErr != nil {
-				log.G(ctx).WithError(removeErr).WithField("path", dir).Error("remove preheat directory")
-			}
-
+			p.stopJob(ctx, cfg, id, dir)
 			return
 		}
 
@@ -413,6 +412,7 @@ func (p *preheater) runJob(ctx context.Context, id daemonID, image *Image, ref *
 		state, err := p.fs.systemd.ActiveState(ctx, unit)
 		return err == nil && state.Stopped(), nil
 	}); err != nil {
+		p.stopJob(ctx, cfg, id, dir)
 		return
 	}
 
@@ -487,6 +487,33 @@ func (p *preheater) startJob(ctx context.Context, cfg *config.Config, id daemonI
 	}
 
 	return nil
+}
+
+// stopJob stops a canceled preheat unit and removes its runtime directory,
+// including any credential on tmpfs.
+func (p *preheater) stopJob(ctx context.Context, cfg *config.Config, id daemonID, dir string) {
+	unit := id.PreheatUnit()
+	logger := log.G(ctx).WithField("unit", unit)
+
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Nydusd.MountTimeout)
+	defer cancel()
+
+	if err := p.fs.systemd.StopUnit(stopCtx, unit); err != nil {
+		logger.WithError(err).Warn("stop canceled preheat unit")
+
+		// Wipe the credential, but keep the directory so cleanupStale stops
+		// the unit on the next startup.
+		configPath := filepath.Join(dir, "config.yaml")
+		if removeErr := os.Remove(configPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			logger.WithError(removeErr).WithField("path", configPath).Error("remove the config of a canceled preheat, which holds its credential")
+		}
+
+		return
+	}
+
+	if err := os.RemoveAll(dir); err != nil {
+		logger.WithError(err).WithField("path", dir).Error("remove the directory of a canceled preheat")
+	}
 }
 
 // linkBlobMetasToCache links the layer's blob metas into the cache and records
