@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	"github.com/godbus/dbus/v5"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -930,6 +931,15 @@ func TestSystemd_runJob(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer time.AfterFunc(50*time.Millisecond, cancel).Stop()
 				assert.ErrorIs(s.StartTransientUnit(ctx, unit), context.Canceled)
+			},
+		},
+		{
+			name: "connection closed while the job runs",
+			expect: func(t *testing.T, s Systemd, unit *Unit) {
+				assert := assert.New(t)
+				assert.NoError(s.Ping(t.Context()))
+				defer time.AfterFunc(50*time.Millisecond, s.Close).Stop()
+				assert.ErrorIs(s.StartTransientUnit(t.Context(), unit), dbus.ErrClosed)
 			},
 		},
 	}

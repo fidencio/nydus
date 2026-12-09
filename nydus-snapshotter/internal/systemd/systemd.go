@@ -19,6 +19,7 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	systemddbus "github.com/coreos/go-systemd/v22/dbus"
+	"github.com/godbus/dbus/v5"
 )
 
 const (
@@ -393,21 +394,34 @@ func (s *systemd) runJob(ctx context.Context, start func(context.Context, *syste
 	ctx, cancel := context.WithTimeout(ctx, jobTimeout)
 	defer cancel()
 
+	var usedConn *systemddbus.Conn
 	ch := make(chan string, 1)
 	if err := s.retryOnDisconnect(ctx, func(conn *systemddbus.Conn) error {
+		usedConn = conn
 		return start(ctx, conn, ch)
 	}); err != nil {
 		return err
 	}
 
-	select {
-	case result := <-ch:
-		if result != jobResultDone {
-			return &jobError{result: result}
-		}
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case result := <-ch:
+			if result != jobResultDone {
+				return &jobError{result: result}
+			}
 
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("wait for job: %w", ctx.Err())
+			return nil
+		case <-tick.C:
+			if usedConn.Connected() {
+				continue
+			}
+
+			s.resetConnection(usedConn)
+			return fmt.Errorf("wait for job: %w", dbus.ErrClosed)
+		case <-ctx.Done():
+			return fmt.Errorf("wait for job: %w", ctx.Err())
+		}
 	}
 }

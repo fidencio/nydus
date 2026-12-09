@@ -61,6 +61,11 @@ func (s *systemd) retryOnDisconnect(ctx context.Context, op func(*systemddbus.Co
 func (s *systemd) connection(ctx context.Context) (*systemddbus.Conn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.conn != nil && !s.conn.Connected() {
+		s.conn.Close()
+		s.conn = nil
+	}
+
 	if s.conn == nil {
 		conn, err := systemddbus.NewWithContext(context.WithoutCancel(ctx))
 		if err != nil {
