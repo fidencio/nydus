@@ -131,7 +131,7 @@ func TestConcurrentDaemons(t *testing.T) {
 	assert.Len(t, units, count)
 	assertFiles(t, containers[0], images[0])
 	assertFiles(t, containers[count-1], images[count-1])
-	assert.Contains(t, n.metrics(t), "nydus_snapshotter_daemon_start_failures_total 0")
+	assert.Contains(t, n.metrics(t), "nydus_snapshotter_daemon_start_failure_total 0")
 
 	n.removeContainers(t)
 	n.gc(t)

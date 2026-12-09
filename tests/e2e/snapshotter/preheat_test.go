@@ -87,8 +87,8 @@ func TestPreheat(t *testing.T) {
 	assert.Equal(t, challenges, auth.challenges.Load())
 
 	metrics := n.metrics(t)
-	assert.Contains(t, metrics, `nydus_snapshotter_preheats_total{result="success"} 1`)
-	assert.Contains(t, metrics, `nydus_snapshotter_preheats_total{result="failure"} 1`)
+	assert.Contains(t, metrics, "nydus_snapshotter_preheat_total 2")
+	assert.Contains(t, metrics, "nydus_snapshotter_preheat_failure_total 1")
 	assert.Contains(t, metrics, "nydus_snapshotter_running_preheats 0")
 }
 

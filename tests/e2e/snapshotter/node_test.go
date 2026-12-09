@@ -171,9 +171,9 @@ func (n *node) writeConfig(t *testing.T) {
 		t.FailNow()
 	}
 
-	auth := map[string]any{"docker_config": map[string]any{"path": n.dockerConfig}}
+	keychain := map[string]any{"docker_config": map[string]any{"path": n.dockerConfig}}
 	if n.kubeconfig != "" {
-		auth["kube_secret"] = map[string]any{"enable": true, "kubeconfig": n.kubeconfig, "label_selector": n.selector}
+		keychain["kube_secret"] = map[string]any{"enable": true, "kubeconfig": n.kubeconfig, "label_selector": n.selector}
 	}
 
 	cgroup := map[string]any{"slice": n.slice}
@@ -188,7 +188,7 @@ func (n *node) writeConfig(t *testing.T) {
 		"log":         map[string]any{"level": "debug"},
 		"metrics":     map[string]any{"addr": n.metricsAddress},
 		"registry":    map[string]any{"config_path": n.certsDir()},
-		"auth":        auth,
+		"keychain":    keychain,
 		"containerd":  map[string]any{"addr": n.containerdAddress()},
 		"nydusd":      map[string]any{"binary": nydus},
 		"cgroup":      cgroup,

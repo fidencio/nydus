@@ -39,7 +39,9 @@ func TestKubeSecretRotation(t *testing.T) {
 	c.applySecret(t, auth.host, "nydus", "second")
 	if !assert.Eventually(t, func() bool {
 		_, metrics, err := n.get("/metrics")
-		return err == nil && strings.Contains(metrics, `nydus_snapshotter_auth_updates_total{result="success"} 1`)
+		return err == nil &&
+			strings.Contains(metrics, "nydus_snapshotter_daemon_credential_sync_total 1") &&
+			strings.Contains(metrics, "nydus_snapshotter_daemon_credential_sync_failure_total 0")
 	}, startTimeout, 200*time.Millisecond) {
 		t.FailNow()
 	}

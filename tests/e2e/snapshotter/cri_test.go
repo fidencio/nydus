@@ -18,7 +18,9 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
@@ -120,10 +122,13 @@ func (c *criClient) runPod(t *testing.T, n *node) (string, *runtimeapi.PodSandbo
 
 func (c *criClient) removePod(t *testing.T, pod string) {
 	t.Helper()
-	_, err := c.runtime.StopPodSandbox(c.ctx, &runtimeapi.StopPodSandboxRequest{PodSandboxId: pod})
-	assert.NoError(t, err)
-	_, err = c.runtime.RemovePodSandbox(c.ctx, &runtimeapi.RemovePodSandboxRequest{PodSandboxId: pod})
-	assert.NoError(t, err)
+	if _, err := c.runtime.StopPodSandbox(c.ctx, &runtimeapi.StopPodSandboxRequest{PodSandboxId: pod}); status.Code(err) != codes.NotFound {
+		assert.NoError(t, err)
+	}
+
+	if _, err := c.runtime.RemovePodSandbox(c.ctx, &runtimeapi.RemovePodSandboxRequest{PodSandboxId: pod}); status.Code(err) != codes.NotFound {
+		assert.NoError(t, err)
+	}
 }
 
 func (c *criClient) pull(t *testing.T, ref string, sandbox *runtimeapi.PodSandboxConfig) {
