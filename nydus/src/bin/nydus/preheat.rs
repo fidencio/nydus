@@ -1,6 +1,6 @@
 use clap::Parser;
 use nydus::error::{Context, Error, Result};
-use nydus::preheat::{write_failure, Preheat};
+use nydus::preheat::{Preheat, Progress};
 use nydus_backend::Backend;
 use nydus_config::{BackendConfig, Config};
 use nydus_core::{CacheOptions, ErofsReader, Metrics};
@@ -105,9 +105,11 @@ impl PreheatCommand {
     /// Runs the preheat. A preheat that cannot start has no status yet, so
     /// its failure is written to the state file here.
     fn run(&self) -> Result<()> {
-        let (_runtime, preheat) = self
-            .prepare()
-            .inspect_err(|err| write_failure(&self.state_file, err))?;
+        let (_runtime, preheat) = self.prepare().inspect_err(|err| {
+            if let Err(err) = Progress::failed(err.report()).write(&self.state_file) {
+                error!("{}", err.report());
+            }
+        })?;
         preheat.run()
     }
 
