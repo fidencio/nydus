@@ -117,12 +117,12 @@ func TestKeychain_Resolve(t *testing.T) {
 			},
 		},
 		{
-			name:                 "fail when only tokens match",
+			name:                 "fall back to anonymous when only tokens match",
 			dockerConfigProvider: `{"auths":{"registry.example.com":{"registrytoken":"token"}}}`,
 			ref:                  mockRegistryReference,
 			expect: func(t *testing.T, auth string, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "no usable credential for registry.example.com/team/app")
+				assert.NoError(err)
 				assert.Empty(auth)
 			},
 		},

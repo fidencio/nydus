@@ -12,7 +12,6 @@ package keychain
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -127,7 +126,7 @@ func (k *keychain) Resolve(ctx context.Context, ref *registry.Reference) (string
 	}
 
 	if len(creds) > 0 {
-		return "", fmt.Errorf("no usable credential for %s: %d matching entries hold no username:password", target, len(creds))
+		log.G(ctx).WithFields(log.Fields{"target": target, "entries": len(creds)}).Warn("skip matching credential entries without username:password, falling back to anonymous access")
 	}
 
 	return "", nil
