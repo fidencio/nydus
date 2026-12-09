@@ -6,11 +6,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
-use http::Extensions;
 use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
-use reqwest::{Certificate, Client, Request};
-use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Middleware, Next};
+use reqwest::{Certificate, Client};
+use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_retry::{policies::ExponentialBackoff, RetryTransientMiddleware};
 use tracing::debug;
 use url::{Position, Url};
@@ -68,7 +67,7 @@ impl Http {
             Some(proxy) => builder.proxy(reqwest::Proxy::all(&proxy.addr).map_err(|err| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("invalid proxy addr {}: {err}", redact_url_str(&proxy.addr)),
+                    format!("invalid proxy addr {}: {err}", proxy.addr),
                 )
             })?),
             None => builder.no_proxy(),
@@ -100,13 +99,8 @@ impl Http {
         }
 
         if let Some(proxy) = proxy {
-            client = client.with(CircuitBreaker::new(&redact_url_str(&proxy.addr)));
+            client = client.with(CircuitBreaker::new(&proxy.addr));
         }
-
-        // Strip query, fragment, and userinfo from reqwest errors before retry
-        // middleware wraps them, so signed URLs and proxy credentials never
-        // surface in logs or status files.
-        client = client.with(RedactUrl);
 
         Ok(Self {
             client: client.build(),
@@ -120,63 +114,11 @@ impl Http {
             .map(|response| Response {
                 status: response.status(),
                 headers: response.headers().clone(),
-                body: response
-                    .bytes_stream()
-                    .map_err(|err| io::Error::other(redact_reqwest_error(err)))
-                    .boxed(),
+                body: response.bytes_stream().map_err(io::Error::other).boxed(),
                 fallback: Arc::default(),
             })
             .map_err(io::Error::other)
     }
-}
-
-/// Reqwest middleware that strips URL secrets from transport errors.
-struct RedactUrl;
-
-/// Implements URL redaction as a reqwest middleware.
-#[async_trait]
-impl Middleware for RedactUrl {
-    /// Runs the request and redacts any URL carried by a reqwest error.
-    async fn handle(
-        &self,
-        req: Request,
-        extensions: &mut Extensions,
-        next: Next<'_>,
-    ) -> reqwest_middleware::Result<reqwest::Response> {
-        next.run(req, extensions).await.map_err(|err| match err {
-            reqwest_middleware::Error::Reqwest(err) => {
-                reqwest_middleware::Error::Reqwest(redact_reqwest_error(err))
-            }
-            other => other,
-        })
-    }
-}
-
-/// Strips userinfo, query, and fragment from `url` in place.
-fn redact_url(url: &mut Url) {
-    url.set_query(None);
-    url.set_fragment(None);
-    url.set_username("").ok();
-    url.set_password(None).ok();
-}
-
-/// Returns `addr` with userinfo, query, and fragment stripped when parseable.
-fn redact_url_str(addr: &str) -> String {
-    match Url::parse(addr) {
-        Ok(mut url) => {
-            redact_url(&mut url);
-            url.to_string()
-        }
-        Err(_) => "<invalid url>".to_string(),
-    }
-}
-
-/// Strips userinfo, query, and fragment from the URL carried by `err`.
-fn redact_reqwest_error(mut err: reqwest::Error) -> reqwest::Error {
-    if let Some(url) = err.url_mut() {
-        redact_url(url);
-    }
-    err
 }
 
 /// Implements the fetcher over the origin HTTP client.
@@ -342,44 +284,5 @@ mod tests {
             .unwrap();
             assert_eq!(http.get(&url, HeaderMap::new()).await.is_ok(), expected);
         }
-    }
-
-    #[tokio::test]
-    async fn get_redacts_url_secrets_from_transport_errors() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let http = Http::new(
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            1,
-            None,
-            &TlsConfig::default(),
-            None,
-        )
-        .unwrap();
-        let url: Url = format!(
-            "http://alice:supersecret@{addr}/blob?X-Amz-SignedHeaders=host,x-amz-date&X-Amz-Signature=topsecret#fragtoken"
-        )
-        .parse()
-        .unwrap();
-
-        let Err(err) = http.get(&url, HeaderMap::new()).await else {
-            panic!("expected transport error");
-        };
-        let mut chain = err.to_string();
-        let mut source = std::error::Error::source(&err);
-        while let Some(cause) = source {
-            chain.push_str(": ");
-            chain.push_str(&cause.to_string());
-            source = cause.source();
-        }
-
-        assert!(chain.contains(&format!("http://{addr}/blob")), "{chain}");
-        assert!(!chain.contains("alice"), "{chain}");
-        assert!(!chain.contains("supersecret"), "{chain}");
-        assert!(!chain.contains("topsecret"), "{chain}");
-        assert!(!chain.contains("fragtoken"), "{chain}");
     }
 }
