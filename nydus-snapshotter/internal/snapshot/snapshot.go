@@ -451,7 +451,12 @@ func (s *snapshotter) Remove(ctx context.Context, key string) error {
 // Walk walks the snapshots matching the filters.
 func (s *snapshotter) Walk(ctx context.Context, fn snapshots.WalkFunc, filters ...string) error {
 	return s.metaStore.WithTransaction(ctx, false, func(ctx context.Context) error {
-		return storage.WalkInfo(ctx, fn, filters...)
+		// A fresh metastore has no snapshots bucket yet.
+		if err := storage.WalkInfo(ctx, fn, filters...); err != nil && !errdefs.IsNotFound(err) {
+			return err
+		}
+
+		return nil
 	})
 }
 
@@ -467,8 +472,9 @@ func (s *snapshotter) Walk(ctx context.Context, fn snapshots.WalkFunc, filters .
 func (s *snapshotter) Cleanup(ctx context.Context) error {
 	var orphanDirs []string
 	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+		// A fresh metastore has no snapshots bucket yet.
 		ids, err := storage.IDMap(ctx)
-		if err != nil {
+		if err != nil && !errdefs.IsNotFound(err) {
 			return err
 		}
 

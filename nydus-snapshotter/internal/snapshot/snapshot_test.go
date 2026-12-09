@@ -307,6 +307,19 @@ func TestSnapshotter_Prepare(t *testing.T) {
 			},
 		},
 		{
+			name: "walk on a fresh empty store",
+			expect: func(t *testing.T, sn Snapshotter) {
+				assert := assert.New(t)
+				var count int
+				err := sn.Walk(t.Context(), func(context.Context, snapshots.Info) error {
+					count++
+					return nil
+				})
+				assert.NoError(err)
+				assert.Zero(count)
+			},
+		},
+		{
 			name: "mounts, usage and commit of a snapshot that does not exist",
 			expect: func(t *testing.T, sn Snapshotter) {
 				assert := assert.New(t)
@@ -376,7 +389,10 @@ func TestSnapshotter_Cleanup(t *testing.T) {
 			name: "metadata store that holds no snapshot yet",
 			expect: func(t *testing.T, sn Snapshotter, root string) {
 				assert := assert.New(t)
-				assert.ErrorIs(sn.Cleanup(t.Context()), errdefs.ErrNotFound)
+				orphan := filepath.Join(root, snapshotsDirName, "orphan")
+				assert.NoError(os.MkdirAll(orphan, 0o700))
+				assert.NoError(sn.Cleanup(t.Context()))
+				assert.NoDirExists(orphan)
 			},
 		},
 		{
