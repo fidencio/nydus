@@ -81,6 +81,30 @@ func TestHosts_Resolve(t *testing.T) {
 			},
 		},
 		{
+			name: "empty ca string skipped",
+			host: "registry.example.com",
+			files: map[string]string{
+				"registry.example.com/hosts.toml": `ca = ""`,
+			},
+			expect: func(t *testing.T, root string, endpoint *Endpoint, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Empty(endpoint.CACerts)
+			},
+		},
+		{
+			name: "empty ca entry in list skipped",
+			host: "registry.example.com",
+			files: map[string]string{
+				"registry.example.com/hosts.toml": `ca = ["", "/etc/pki/ca.pem"]`,
+			},
+			expect: func(t *testing.T, root string, endpoint *Endpoint, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Equal([]string{"/etc/pki/ca.pem"}, endpoint.CACerts)
+			},
+		},
+		{
 			name: "ca list holding a number",
 			host: "registry.example.com",
 			files: map[string]string{
@@ -186,6 +210,18 @@ server = "https://docker.io"
 [host."https://registry-1.docker.io"]
   capabilities = ["pull", "resolve"]
 `,
+			},
+			expect: func(t *testing.T, root string, endpoint *Endpoint, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Equal(&Endpoint{Addr: "https://registry-1.docker.io"}, endpoint)
+			},
+		},
+		{
+			name: "index.docker.io server maps to registry-1.docker.io",
+			host: "docker.io",
+			files: map[string]string{
+				"docker.io/hosts.toml": `server = "https://index.docker.io"`,
 			},
 			expect: func(t *testing.T, root string, endpoint *Endpoint, err error) {
 				assert := assert.New(t)
@@ -441,6 +477,16 @@ func TestNormalizeHost(t *testing.T) {
 			name:   "other registry host",
 			host:   "ghcr.io",
 			expect: "ghcr.io",
+		},
+		{
+			name:   "uppercase registry host",
+			host:   "MyReg.Example.com:5000",
+			expect: "myreg.example.com:5000",
+		},
+		{
+			name:   "uppercase docker hub legacy index host",
+			host:   "INDEX.DOCKER.IO",
+			expect: "docker.io",
 		},
 	}
 

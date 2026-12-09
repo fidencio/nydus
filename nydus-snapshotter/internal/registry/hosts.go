@@ -43,9 +43,10 @@ const (
 	HostsFile = "hosts.toml"
 )
 
-// NormalizeHost returns the canonical registry host name, mapping Docker Hub's
-// legacy index and registry hosts to dockerHubHost.
+// NormalizeHost returns the canonical lowercase registry host name, mapping
+// Docker Hub's legacy index and registry hosts to dockerHubHost.
 func NormalizeHost(host string) string {
+	host = strings.ToLower(host)
 	switch host {
 	case dockerHubIndexHost, dockerHubRegistryHost:
 		return dockerHubHost
@@ -106,6 +107,10 @@ func (e *Endpoint) Apply(data []byte, dir string) error {
 	}
 
 	for _, ca := range cas {
+		if ca == "" {
+			continue
+		}
+
 		if !filepath.IsAbs(ca) {
 			ca = filepath.Join(dir, ca)
 		}
@@ -175,7 +180,7 @@ func (f *hostFileConfig) addr() (string, error) {
 	// containerd reaches Docker Hub through the [host] table its docs put
 	// beside this server; a daemon reads from the server alone.
 	host := parsedURL.Host
-	if host == dockerHubHost {
+	if NormalizeHost(host) == dockerHubHost {
 		host = dockerHubRegistryHost
 	}
 
@@ -265,7 +270,7 @@ func (h *Hosts) hostDir(host string) (string, error) {
 
 // defaultEndpoint returns containerd's default endpoint of host.
 func (h *Hosts) defaultEndpoint(host string) *Endpoint {
-	if host == dockerHubHost {
+	if NormalizeHost(host) == dockerHubHost {
 		return &Endpoint{Addr: dockerHubAddr}
 	}
 

@@ -7,6 +7,7 @@
 package keychain
 
 import (
+	"cmp"
 	"encoding/base64"
 	"fmt"
 	"maps"
@@ -63,10 +64,22 @@ func (k *keyring) lookup(target registryKey) []credential {
 		}
 	}
 
-	// Reverse sort the keys, so more specific keys match first: for
-	// quay.io/coreos/etcd, quay.io/coreos comes before quay.io.
-	slices.Sort(keys)
-	slices.Reverse(keys)
+	// Sort matched keys from most to least specific: fewer host wildcards
+	// first, then longer path, then reverse lexicographical order for
+	// deterministic tie-breaking.
+	slices.SortFunc(keys, func(a, b registryKey) int {
+		aHost, aPath, _ := strings.Cut(string(a), "/")
+		bHost, bPath, _ := strings.Cut(string(b), "/")
+		if c := cmp.Compare(strings.Count(aHost, "*"), strings.Count(bHost, "*")); c != 0 {
+			return c
+		}
+
+		if c := cmp.Compare(len(bPath), len(aPath)); c != 0 {
+			return c
+		}
+
+		return cmp.Compare(b, a)
+	})
 
 	var creds []credential
 	for _, key := range keys {
@@ -123,7 +136,8 @@ type registryKey string
 // key as kubelet's default registry fallback does.
 func newRegistryKey(host, path string) registryKey {
 	host = registry.NormalizeHost(host)
-	if path == "" || path == "/" {
+	path = strings.TrimRight(path, "/")
+	if path == "" {
 		return registryKey(host)
 	}
 
@@ -131,7 +145,7 @@ func newRegistryKey(host, path string) registryKey {
 }
 
 // parseRegistryKey returns the key of a docker config registry: its host and
-// path without scheme, with /v1/ and /v2/ meaning the host only.
+// path without scheme, with /v1 and /v2 meaning the host only.
 func parseRegistryKey(addr string) (registryKey, error) {
 	value := addr
 	if !strings.HasPrefix(value, "https://") && !strings.HasPrefix(value, "http://") {
@@ -143,9 +157,8 @@ func parseRegistryKey(addr string) (registryKey, error) {
 		return "", fmt.Errorf("parse registry %q: %w", addr, err)
 	}
 
-	// Treat /v2/ and /v1/ as equivalent to the hostname.
-	path := parsedURL.Path
-	if strings.HasPrefix(path, "/v2/") || strings.HasPrefix(path, "/v1/") {
+	path := strings.TrimRight(parsedURL.Path, "/")
+	if path == "/v2" || path == "/v1" || strings.HasPrefix(path, "/v2/") || strings.HasPrefix(path, "/v1/") {
 		path = path[3:]
 	}
 
@@ -166,7 +179,11 @@ func (k registryKey) matches(target registryKey) (bool, error) {
 		return false, err
 	}
 
-	if port != targetPort || len(parts) != len(targetParts) || !strings.HasPrefix(targetPath, path) {
+	if port != targetPort || len(parts) != len(targetParts) {
+		return false, nil
+	}
+
+	if path != "" && targetPath != path && !strings.HasPrefix(targetPath, path+"/") {
 		return false, nil
 	}
 
@@ -194,5 +211,5 @@ func (k registryKey) split() ([]string, string, string, error) {
 
 	// Hostname drops the brackets of an IPv6 literal, which a glob would read
 	// as a character class.
-	return strings.Split(parsedURL.Hostname(), "."), parsedURL.Port(), parsedURL.Path, nil
+	return strings.Split(parsedURL.Hostname(), "."), parsedURL.Port(), strings.TrimRight(parsedURL.Path, "/"), nil
 }

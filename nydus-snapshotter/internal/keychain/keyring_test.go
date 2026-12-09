@@ -48,6 +48,26 @@ func TestKeyring_lookup(t *testing.T) {
 			},
 		},
 		{
+			name:   "strip v1 path without trailing slash",
+			auths:  map[string]authConfig{"https://index.docker.io/v1": mockAuthConfig},
+			target: "docker.io/library/ubuntu",
+			expect: func(t *testing.T, creds []credential) {
+				assert := assert.New(t)
+				assert.Len(creds, 1)
+				assert.Equal(registryKey("docker.io"), creds[0].key)
+			},
+		},
+		{
+			name:   "uppercase host matches lowercase target",
+			auths:  map[string]authConfig{"MyReg.Example.com": mockAuthConfig},
+			target: "myreg.example.com/team/app",
+			expect: func(t *testing.T, creds []credential) {
+				assert := assert.New(t)
+				assert.Len(creds, 1)
+				assert.Equal(registryKey("myreg.example.com"), creds[0].key)
+			},
+		},
+		{
 			name:   "match wildcard host",
 			auths:  map[string]authConfig{"*.example.com": mockAuthConfig},
 			target: "registry.example.com/app",
@@ -93,6 +113,15 @@ func TestKeyring_lookup(t *testing.T) {
 			},
 		},
 		{
+			name:   "path prefix requires slash boundary",
+			auths:  map[string]authConfig{"registry.example.com/team": mockAuthConfig},
+			target: "registry.example.com/team2/app",
+			expect: func(t *testing.T, creds []credential) {
+				assert := assert.New(t)
+				assert.Empty(creds)
+			},
+		},
+		{
 			name: "most specific key first",
 			auths: map[string]authConfig{
 				"registry.example.com":      {Username: "host"},
@@ -106,6 +135,26 @@ func TestKeyring_lookup(t *testing.T) {
 				assert.Equal("team", creds[0].Username)
 				assert.Equal("host", creds[1].Username)
 				assert.Equal("wildcard", creds[2].Username)
+			},
+		},
+		{
+			name: "fewer host wildcards win over wildcard paths and more wildcards",
+			auths: map[string]authConfig{
+				"*.*.example.com":      {Username: "two-wildcards"},
+				"*.a.example.com/team": {Username: "one-wildcard-path"},
+				"*.a.example.com":      {Username: "one-wildcard"},
+				"0.a.example.com":      {Username: "exact-host"},
+				"0.a.example.com/team": {Username: "exact-path"},
+			},
+			target: "0.a.example.com/team/app",
+			expect: func(t *testing.T, creds []credential) {
+				assert := assert.New(t)
+				assert.Len(creds, 5)
+				assert.Equal("exact-path", creds[0].Username)
+				assert.Equal("exact-host", creds[1].Username)
+				assert.Equal("one-wildcard-path", creds[2].Username)
+				assert.Equal("one-wildcard", creds[3].Username)
+				assert.Equal("two-wildcards", creds[4].Username)
 			},
 		},
 		{
@@ -163,6 +212,26 @@ func TestRegistryKey_matches(t *testing.T) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.True(matched)
+			},
+		},
+		{
+			name:   "exact path match",
+			key:    "registry.example.com/team",
+			target: "registry.example.com/team",
+			expect: func(t *testing.T, matched bool, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.True(matched)
+			},
+		},
+		{
+			name:   "path prefix does not match sibling prefix",
+			key:    "registry.example.com/team",
+			target: "registry.example.com/team2/app",
+			expect: func(t *testing.T, matched bool, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.False(matched)
 			},
 		},
 		{
