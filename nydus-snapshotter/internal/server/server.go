@@ -266,7 +266,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 //	    SdNotify  READY=1
 //
 //	[3] serve gRPC until ctx.Done() or serve error, then graceful shutdown
-//	    SdNotify STOPPING=1 ─▶ gRPC GracefulStop ─▶ metricsServer.Close ─▶ cancel & wg.Wait ─▶ Close()
+//	    cancel ─▶ SdNotify STOPPING=1 ─▶ gRPC GracefulStop ─▶ metricsServer.Close ─▶ wg.Wait ─▶ Close()
 func (s *Server) Serve(ctx context.Context) error {
 	defer s.Close()
 
@@ -316,7 +316,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	// Serve the gRPC server until ctx is done or Serve fails.
 	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
+	context.AfterFunc(ctx, func() {
 		defer close(done)
 
 		log.G(ctx).Info("stopping nydus-snapshotter")
@@ -346,9 +346,11 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	log.G(ctx).WithField("address", s.cfg.GRPC.Addr).Info("serving snapshotter")
 	err = s.grpcServer.Serve(listener)
-	if !stop() {
-		<-done
-	}
+
+	// A Serve that fails on its own leaves the handlers of open connections
+	// running, so stop the server gracefully before the stores close.
+	cancel()
+	<-done
 
 	if errors.Is(err, grpc.ErrServerStopped) {
 		err = nil
@@ -360,7 +362,6 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.metricsServer.Close()
 	}
 
-	cancel()
 	wg.Wait()
 	return err
 }
