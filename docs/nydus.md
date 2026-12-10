@@ -348,7 +348,7 @@ Options:
 	--compressor <COMPRESSOR>
 		Specify the data layout and compression. zstd, lz4 and none build chunk groups the nydus daemon fetches on demand and decodes, described by the blob meta. The erofs-* values instead build a native EROFS layer without blob meta: the full blob's data region is the raw layer device, so the store file serves as a device= of a kernel block-device mount and the nydus daemons never fetch it on demand. erofs-none stores the chunks uncompressed at their block addresses; erofs-lz4 and erofs-zstd compress file data into native LZ4 or zstd pclusters the kernel decompresses (64KiB pclusters, files up to 64KiB packed into the shared fragment inode; kernel mounts need 6.1+ for erofs-lz4 and 6.10+ for erofs-zstd). --digester does not apply to the erofs-* values [env: NYDUS_BUILD_COMPRESSOR=] [default: zstd] [possible values: none, zstd, lz4, erofs-none, erofs-lz4, erofs-zstd]
 	--digester <DIGESTER>
-		Specify the digest algorithm recorded in the blob meta, one BLAKE3 digest per chunk group over its chunks back to back, for a lone chunk its content digest; "none" records no digests and skips hashing, for content already verified upstream [env: NYDUS_BUILD_DIGESTER=] [default: blake3] [possible values: blake3, none]
+		Specify the digest algorithm recorded in the blob meta, one BLAKE3 digest per chunk group over its chunks back to back, for a large chunk its content digest; "none" records no digests and skips hashing, for content already verified upstream [env: NYDUS_BUILD_DIGESTER=] [default: blake3] [possible values: blake3, none]
 	--blob-id <BLOB_ID>
 		Name the blob with this 64-hex id (e.g. the OCI layer digest) instead of its SHA256, skipping the data and full-blob hashing; with --blob-dir an existing entry of that name is replaced. Only local stores resolve such blobs (the id is the file name under --blob-dir); a registry serves blobs by their real digest [env: NYDUS_BUILD_BLOB_ID=]
 	--exclude <EXCLUDE>
@@ -398,16 +398,9 @@ Current implementation notes:
 	distributed with this repository. The minimum
 	must be a power of two between 4 KiB and 512 MiB, and may exceed the
 	chunk size. Build records it as `bytes_per_chunk_group_index`; the file format does
-	not store the writer's lone-chunk threshold. Readers validate group spans
+	not store the writer's large-chunk threshold. Readers validate group spans
 	against the index span.
-- Deduplication is on by default and needs no option: a chunk of at least
-	the group minimum that repeats an earlier chunk of the same blob hands its
-	chunk index the first copy's placement, so the payload is stored once.
-	Packed chunks are left alone, which keeps the content-defined group
-	boundaries of similar images aligned for deduplication by group digest.
-	A build without a digester, or with an erofs-* compressor, cannot
-	deduplicate and simply stores every chunk; it does not fail. A build that
-	does deduplicate is smaller but not byte-identical to one that does not.
+- A repeated large chunk is stored once (see [Chunk dedup](#chunk-dedup)).
 - `--blob <path>` stores the full blob at `<path>` and a standalone blob meta
 	copy at `<path>.blob.meta`. If `<path>` already exists and is a FIFO, build
 	writes the full blob stream to that FIFO instead of creating a regular file.
@@ -509,7 +502,7 @@ chunks' bytes back to back, without the tail-block padding after each file
 	closes, so the builder resolves the inode chunk indexes when the data
 	region is complete, before the bootstrap is rendered.
 - Every group but the last covers at least the `bytes_per_chunk_group_index` recorded in
-	the blob meta (the chunk group minimum size, 2 MiB by default: a lone
+	the blob meta (the chunk group minimum size, 2 MiB by default: a large
 	chunk is at least that, and so is a closed pack). ChunkGroupIndexTable
 	has one four-byte entry per `bytes_per_chunk_group_index` (four bytes per 2 MiB by default),
 	and locates a group by direct indexing and at most one forward correction (see
@@ -521,42 +514,15 @@ chunks' bytes back to back, without the tail-block padding after each file
 	groups in the same backend read.
 - An all-zero chunk-sized chunk (a hole) is not stored at all and gets the
 	EROFS null chunk index.
-- By default identical lone chunks are stored once: a duplicate's EROFS
-	chunk index points at the first copy's blocks instead of taking a group of
-	its own, so the blob holds fewer chunks and groups (and the same input no
-	longer builds byte-identically to a build that does not deduplicate).
-	Packed chunks keep their copies, so grouping and group digests of small
-	chunks are unchanged.
-
-- At runtime, deduplication changes what is fetched, not the layer blobs. An
-	on-demand read fetches the chunk group its chunk index names, so a repeated
-	chunk is fetched and cached once. Prefetch, when enabled, never follows
-	chunk indexes, and what it pulls depends on the image. Without an ondemand
-	blob, `prefetch.scope=auto` resolves to `all`, every blob is streamed
-	whole, and each copy a merge left in a layer is pulled even though no chunk
-	index names it. An optimized image lists the ondemand blob first (see
-	[Optimize](#optimize)) and resolves `auto` to `ondemand`: prefetch streams
-	just that blob — the recorded working set, one copy per recorded source
-	group in first-access order (see [Blob prefetch](#blob-prefetch)) — decodes
-	it, and writes the groups into the source blobs' caches without pulling the
-	source blobs' data. Merge aliasing already rewrote duplicate chunk indexes
-	to the lower copy, so the record names that copy only; an explicit
-	`prefetch.scope=all` still pulls the source blobs afterwards, skipping the
-	groups the redirects filled. A deduplicated build already stores a repeated
-	lone chunk once, so prefetching that blob pulls it once too. The merged
-	blobs keep every duplicate group, so `nydus_cache_bytes` counts the copies:
-	`nydus_cache_bytes{status="uncached"}` can stay above zero for groups
-	(copied or not) neither a read nor a prefetch has fetched yet.
-
 - On fill the daemon writes a decoded group back onto its blocks of the
 	padded address space (gathering the chunks into `pwritev` runs), so the
 	cache file, `read_at` and the pmem/DAX extents are a mirror of the address
 	space; only the fetch side sees the dense stream.
 - The blob meta records one 24-byte entry per group (compressed offset,
 	start block, first chunk index, payload size, crc32c), one four-byte length
-	per stored chunk (including a lone chunk)
+	per stored chunk (including a large chunk)
 	and one 32-byte BLAKE3 digest per group over the group's chunks back to
-	back, for a lone chunk its plain content digest (see
+	back, for a large chunk its plain content digest (see
 	[Chunk group digest](#chunk-group-digest); no digests with
 	`--digester none`).
 
@@ -567,6 +533,32 @@ less and let the ondemand blob copy less around the recorded chunks. The
 on-demand fetch size (`storage.fetch_size`) is independent of it and is
 the read-ahead knob. `nydus check` reports the group, chunk, digest and
 redirect counts and the payload size per blob.
+
+#### Chunk dedup
+
+A repeated large chunk is stored once per blob and fetched once per image. The
+match is the chunk group digest alone, with no byte comparison.
+
+- Build: a large chunk whose BLAKE3 digest repeats an earlier large chunk of the
+	same blob takes the first copy's placement. Its EROFS chunk index points at
+	the first copy's blocks, and no chunk group is written for it. Packed chunks
+	keep their copies, so the content-defined group boundaries of similar images
+	stay aligned. A build with `--digester none` or an `erofs-*` compressor
+	stores every chunk. The build summary reports the deduplicated chunks as
+	`DEDUPED CHUNK COUNT` and `DEDUPED CHUNK BYTES`.
+- Merge: a large chunk of an upper layer whose one-chunk group digest matches a
+	lower layer's has its chunk indexes point at the lowest copy. A repeat
+	within one layer keeps the copy its build left. z_erofs layers, raw device
+	layers and blobs without chunk group digests keep every copy. Merge changes
+	only the emitted bootstrap; the source blobs keep every copy.
+- Runtime: an on-demand read fetches the chunk group its chunk index names, so
+	a repeated large chunk is fetched and cached once. Prefetch streams whole
+	blobs and does not follow chunk indexes. Without an ondemand blob,
+	`prefetch.scope=auto` resolves to `all` and also pulls the copies a merge
+	left in the source blobs, so `nydus_cache_bytes{status="uncached"}` can stay
+	above zero for copies nothing reads. An optimized image resolves `auto` to
+	`ondemand` and streams the ondemand blob, which holds one copy per recorded
+	chunk group (see [Blob prefetch](#blob-prefetch)).
 
 #### Native EROFS output
 
@@ -697,14 +689,8 @@ Current implementation notes:
 	metadata tree, applying OCI whiteout rules, and emitting a new device table.
 - Merge records each source full-blob SHA256, rather than the data-region
 	digest stored in its embedded bootstrap, so the store/backend can resolve it.
-- Merge deduplicates chunk groups across layers by default: a duplicate lone
-	chunk group's chunk indexes are rewritten to the lowest layer holding an
-	identical group, matched by group digest and per-chunk lengths. Packed
-	groups are left alone, which keeps the content-defined packing of similar
-	layers aligned. A layer whose blob is a raw device, or lacks chunk group
-	digests, is merged with its copies kept, and a z_erofs merge is not
-	deduplicated at all; neither fails. The source blobs are not modified: they
-	keep every copy, and only fetching and caching are shared.
+- Merge points a repeated large chunk of an upper layer at the lowest layer's
+	copy (see [Chunk dedup](#chunk-dedup)).
 - Chunk-based merges preserve each file's original chunkbits. Native-z layers
 	use the separate relocation path described below.
 - When the first source is a z_erofs layer (`nydus build --compressor erofs-*`),
@@ -2151,8 +2137,9 @@ Subtract the current entry from the next to obtain encoded length, cache
 block count and chunk count. All three starts increase strictly for real
 groups. The block and chunk starts begin at zero; the first compressed
 offset may be larger, so a newer writer may put bytes ahead of the first
-group in the data region. A chunk count of one is a lone chunk; any larger
-count is a pack. There is no special zero-member representation.
+group in the data region. A group holding one chunk of at least
+`bytes_per_chunk_group_index` is a large chunk; any other group is a pack.
+There is no special zero-member representation.
 
 The last entry ends the table: its first three fields contain total data
 bytes, total cache blocks and total chunks; its payload size and CRC fields
@@ -2169,7 +2156,7 @@ the data-region base offset before issuing the encoded range read.
 #### ChunkLengthTable
 
 Each entry is a nonzero `chunk_byte_length` stored as a four-byte integer.
-Every stored chunk has an entry, including lone chunks. The table is ordered
+Every stored chunk has an entry, including large chunks. The table is ordered
 by group, then by chunk within each group. Holes have no entry or payload.
 
 Chunk lengths sum to the group's decoded payload size. Their individually
@@ -2342,7 +2329,7 @@ Hash and validation summary:
 
 - **BLAKE3 per chunk group** (blob meta digest table, one entry per group)
 	— the content identity of the group, BLAKE3 over its decoded payload,
-	for a lone chunk the chunk's own digest (see
+	for a large chunk the chunk's own digest (see
 	[Chunk group digest](#chunk-group-digest)); what a mount checks a group
 	in the cache against, with its CRC32C, after a restart.
 - **CRC32C per chunk group** (blob meta chunk group entry) — validated after
@@ -2417,10 +2404,8 @@ command refuses it). See [Optimize](#optimize) for the CLI and
 ### Merge output
 
 The merge command emits an overlaid standalone bootstrap that references one or
-more previously built full blobs. By default a duplicate lone chunk group whose
-digest and per-chunk lengths match an earlier layer's group has its chunk
-indexes point at that layer's copy; the referenced blobs are left unchanged.
-Packed groups keep their copies so the layers' packing stays aligned.
+more previously built full blobs. A repeated large chunk of an upper layer
+points at the lowest layer's copy (see [Chunk dedup](#chunk-dedup)).
 
 ## z_erofs Layers
 
@@ -2595,7 +2580,7 @@ The build pipeline follows this sequence:
 	join the one open pack in order, which closes at a content-defined
 	boundary (a digest with six low zero bits once the pack spans the pack
 	minimum, five once it spans twice that) or when a chunk would take it
-	past four times the minimum. Every chunk length, including lone chunks,
+	past four times the minimum. Every chunk length, including large chunks,
 	is recorded in ChunkLengthTable. The chunk
 	index handed back for each chunk is a placeholder until its group closes.
 4. Compute BLAKE3 digests over every chunk and CRC32C over
@@ -3343,14 +3328,9 @@ The current merge pipeline is:
 4. Reassign merged NIDs.
 5. Emit an overlaid bootstrap referencing the merged blob set.
 
-Chunk dedup is part of the default pipeline. A plan over the source blobs' blob
-meta runs before step 5: a duplicate lone chunk group whose digest and
-per-chunk lengths match an earlier layer's group is aliased to that layer's
-device and blocks, while packed groups are left in place. A source blob that is
-a raw device or lacks chunk group digests takes part with its copies kept, and
-a z_erofs merge is not deduplicated, so neither aborts the merge. The step only
-changes the emitted bootstrap, never a source blob, and a group is counted
-even when the merged tree ends up shadowing the file that owns it.
+Step 1 also records each layer's large chunks by digest, lowest layer first, so
+step 5 points a repeated large chunk at the lowest copy (see
+[Chunk dedup](#chunk-dedup)).
 
 ## OCI Whiteout Rules
 
@@ -3368,11 +3348,10 @@ on-disk compatibility with earlier Nydus image formats (RAFS v5/v6): bootstraps
 are native EROFS images rather than RAFS metadata. Nydus v2 (RAFS) lives on the
 [`master`](https://github.com/dragonflyoss/nydus/tree/master) branch.
 
-A chunk-group build with the default BLAKE3 digester whose input repeats a
-chunk of 2 MiB or more now produces a different blob and bootstrap than the
-previous release did, since lone-chunk deduplication is on by default: the blob
-is smaller and its chunk indexes point at the first copy. Inputs without such
-repeats, `--digester none` builds and `erofs-*` layers build as before.
+A chunk-group build whose input repeats a large chunk stores it once (see
+[Chunk dedup](#chunk-dedup)), so its blob and bootstrap differ from the
+previous release's. Other inputs, `--digester none` builds and `erofs-*`
+layers build as before.
 
 EROFS compatibility is handled by exposing decoded cache data when running
 compatibility checks against C erofsfuse. Compressed full blobs are Nydus runtime
