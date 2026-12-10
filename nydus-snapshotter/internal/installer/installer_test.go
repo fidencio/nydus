@@ -396,8 +396,8 @@ func TestInstaller_Run(t *testing.T) {
 			tc.mock(t, cfg, mockSystemd.EXPECT(), cancel)
 
 			i, err := New(cfg, mockSystemd)
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
 			tc.expect(t, i.Run(ctx))
@@ -950,8 +950,8 @@ func TestInstaller_install(t *testing.T) {
 				mockSystemd.EXPECT().RestartUnit(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 				mockSystemd.EXPECT().StartUnit(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 				i, err := New(cfg, mockSystemd)
-				if err != nil {
-					t.Fatal(err)
+				if !assert.NoError(t, err) {
+					t.FailNow()
 				}
 
 				assert.NoError(t, i.install(t.Context()))
@@ -961,8 +961,8 @@ func TestInstaller_install(t *testing.T) {
 			mockSystemd := mocks.NewMockSystemd(ctl)
 			tc.mock(mockSystemd.EXPECT())
 			i, err := New(cfg, mockSystemd)
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
 			tc.expect(t, i.install(t.Context()))

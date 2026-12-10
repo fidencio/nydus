@@ -195,9 +195,6 @@ func (c *container) exec(args ...string) (string, error) {
 		return "", fmt.Errorf("%v: %w", args, ctx.Err())
 	}
 
-	// p.Delete cancels the copy of the output before it waits for it, which
-	// loses what the copy has not read yet. Deleting the exec makes the shim
-	// close its end, so the copy runs to the end of the output.
 	if _, err := c.tasks.DeleteProcess(ctx, &tasks.DeleteProcessRequest{ContainerID: c.ID(), ExecID: id}); err != nil {
 		return "", err
 	}

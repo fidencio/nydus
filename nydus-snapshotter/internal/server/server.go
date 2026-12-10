@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	nydussnapshotterv1 "d7y.io/api/v2/pkg/apis/nydussnapshotter/v1"
 	snapshotsapi "github.com/containerd/containerd/api/services/snapshots/v1"
 	"github.com/containerd/containerd/v2/contrib/snapshotservice"
 	"github.com/containerd/containerd/v2/defaults"
@@ -25,6 +24,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
+
+	nydussnapshotterv1 "d7y.io/api/v2/pkg/apis/nydussnapshotter/v1"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"

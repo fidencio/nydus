@@ -13,12 +13,13 @@ import (
 	"testing"
 	"time"
 
-	nydussnapshotterv1 "d7y.io/api/v2/pkg/apis/nydussnapshotter/v1"
 	"github.com/containerd/errdefs"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	nydussnapshotterv1 "d7y.io/api/v2/pkg/apis/nydussnapshotter/v1"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
 	fsmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/mocks"

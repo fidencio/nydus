@@ -15,7 +15,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/util/kubeutil"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kube"
 )
 
 // syncKubeconfig copies the Pod's service account token and CA to the host
@@ -69,7 +69,7 @@ func (i *Installer) syncKubeconfig(ctx context.Context) error {
 // kubeconfig returns a kubeconfig that reaches the API server as in-cluster
 // clients do and reads the token and the CA from host files.
 func (i *Installer) kubeconfig(tokenPath, caPath string) ([]byte, error) {
-	server, err := kubeutil.APIServer()
+	server, err := kube.APIServer()
 	if err != nil {
 		return nil, err
 	}

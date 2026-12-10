@@ -1214,7 +1214,9 @@ nydus-snapshotter/                  module github.com/dragonflyoss/nydus/nydus-s
 │   ├── server/                     wiring, gRPC serving, workers
 │   ├── version/                    -ldflags build information
 │   ├── metrics/                    Prometheus collectors, /metrics server
-│   └── util/                       kmutex/ (keyed mutex, from containerd internal/kmutex), kubeutil/ (API server client of a Pod and node label patches, for installer and uninstaller), testutil/ (helpers tests share)
+│   ├── kmutex/                     keyed mutex, from containerd internal/kmutex
+│   ├── kube/                       API server client of a Pod and node label patches, for installer and uninstaller
+│   └── test/                       shared test helpers
 ├── deploy/                         systemd unit, default config, containerd snippets
 ├── Dockerfile                      installer image: nydus-snapshotter and nydus
 ├── Makefile                        build, test, lint, generate
@@ -1233,9 +1235,8 @@ function. golangci-lint v2 runs Dragonfly's linters plus containerd's. Logging
 Behaviour lives in methods: a package-level function is a constructor
 (`New`, `newX`, `ParseX`, `xFromY`), and a string with rules of its own gets a
 small named type to hang them on (`registryKey.matches`, `cacheFile.blobID`,
-`dbusError.is`). A helper that several packages share goes into
-`internal/util/<topic>`, as Kubernetes keeps `pkg/util/<topic>` and stargz
-and soci keep `util/<topic>util`.
+`dbusError.is`). Shared internal packages live directly under `internal/` by
+responsibility (`internal/kmutex`, `internal/kube`).
 It is released with the repository's `v*` tags: the release tarball carries a
 static `nydus-snapshotter` next to `nydus` and `nydusify`, the version is
 injected with `-ldflags` like `nydusify`, and

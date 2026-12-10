@@ -30,6 +30,7 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 	drivermocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/driver/mocks"
 	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	nydusdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd/mocks"
@@ -37,7 +38,6 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd"
 	systemdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd/mocks"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/util/kmutex"
 )
 
 var (
@@ -1725,46 +1725,66 @@ func (m *mockLocker) Unlock() {
 }
 
 func TestFileSystem_prepareDaemon_gcLock(t *testing.T) {
-	assert := assert.New(t)
-	ctl := gomock.NewController(t)
-	defer ctl.Finish()
-
-	root := t.TempDir()
-	cfg := config.New()
-	cfg.RootDir = filepath.Join(root, "lib")
-	cfg.RuntimeDir = filepath.Join(root, "run")
-	assert.NoError(os.CopyFS(root, mockRootFS))
-	assert.NoError(os.MkdirAll(cfg.CacheDir(), 0o700))
-
-	s, err := store.New(filepath.Join(root, "nydusd.db"))
-	assert.NoError(err)
-	t.Cleanup(func() { s.Close() })
-
-	gcLock := &mockLocker{}
-	driver := drivermocks.NewMockDriver(ctl)
-	driver.EXPECT().Name().Return(config.DriverFUSE).AnyTimes()
-	driver.EXPECT().Unmount(gomock.Any()).DoAndReturn(func(string) error {
-		assert.False(gcLock.held.Load())
-		return nil
-	}).Times(1)
-
-	f := &fileSystem{
-		store:        s,
-		driver:       driver,
-		daemonLocker: kmutex.New(),
-		gcLock:       gcLock,
+	tests := []struct {
+		name   string
+		mock   func(t *testing.T, m *drivermocks.MockDriverMockRecorder, gcLock *mockLocker)
+		expect func(t *testing.T, gcLock *mockLocker, err error)
+	}{
+		{
+			name: "hold gc lock only while linking blob metas and recording daemon",
+			mock: func(t *testing.T, m *drivermocks.MockDriverMockRecorder, gcLock *mockLocker) {
+				m.Name().Return(config.DriverFUSE).AnyTimes()
+				m.Unmount(gomock.Any()).DoAndReturn(func(string) error {
+					assert.False(t, gcLock.held.Load())
+					return nil
+				}).Times(1)
+			},
+			expect: func(t *testing.T, gcLock *mockLocker, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Equal(int32(1), gcLock.locks.Load())
+				assert.Equal(int32(1), gcLock.unlocks.Load())
+				assert.False(gcLock.held.Load())
+			},
+		},
 	}
 
-	id, err := daemonIDFromChainID(mockChainID)
-	assert.NoError(err)
-	ref, err := registry.ParseReference(mockImageRef)
-	assert.NoError(err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctl := gomock.NewController(t)
+			defer ctl.Finish()
 
-	image := &Image{ChainID: mockChainID, Ref: mockImageRef, SnapshotFSDir: filepath.Join(root, "bootstrap", "fs")}
-	assert.NoError(f.prepareDaemon(cfg, f.newDaemon(cfg, id), ref, image))
-	assert.Equal(int32(1), gcLock.locks.Load())
-	assert.Equal(int32(1), gcLock.unlocks.Load())
-	assert.False(gcLock.held.Load())
+			root := t.TempDir()
+			cfg := config.New()
+			cfg.RootDir = filepath.Join(root, "lib")
+			cfg.RuntimeDir = filepath.Join(root, "run")
+			assert.NoError(t, os.CopyFS(root, mockRootFS))
+			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
+
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
+			assert.NoError(t, err)
+			t.Cleanup(func() { s.Close() })
+
+			gcLock := &mockLocker{}
+			mockDriver := drivermocks.NewMockDriver(ctl)
+			tc.mock(t, mockDriver.EXPECT(), gcLock)
+
+			f := &fileSystem{
+				store:        s,
+				driver:       mockDriver,
+				daemonLocker: kmutex.New(),
+				gcLock:       gcLock,
+			}
+
+			id, err := daemonIDFromChainID(mockChainID)
+			assert.NoError(t, err)
+			ref, err := registry.ParseReference(mockImageRef)
+			assert.NoError(t, err)
+
+			image := &Image{ChainID: mockChainID, Ref: mockImageRef, SnapshotFSDir: filepath.Join(root, "bootstrap", "fs")}
+			tc.expect(t, gcLock, f.prepareDaemon(cfg, f.newDaemon(cfg, id), ref, image))
+		})
+	}
 }
 
 func TestFileSystem_writeDaemonConfig(t *testing.T) {

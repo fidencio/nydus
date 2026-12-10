@@ -21,6 +21,7 @@ import (
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/installer"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kube"
 )
 
 var (
@@ -170,7 +171,7 @@ func TestUninstaller_Run(t *testing.T) {
 			client := fake.NewClientset(tc.nodes...)
 			tc.mock(client)
 
-			u := &Uninstaller{kubeClient: client}
+			u := &Uninstaller{kubeClient: kube.NewWithClientset(client)}
 			err := u.Run(t.Context())
 			var verbs []string
 			for _, action := range client.Actions() {

@@ -30,7 +30,7 @@ func TestPreheat(t *testing.T) {
 	client := n.preheats(t)
 
 	_, err := client.StatImage(n.ctx, n.statRequest(img.nydus))
-	assert.Equal(t, codes.NotFound, status.Code(err), err)
+	assert.Equal(t, codes.NotFound, status.Code(err))
 
 	_, err = client.PreheatImage(n.ctx, n.preheatRequest(img.nydus, "nydus", "wrong"))
 	if !assert.NoError(t, err) {
@@ -51,7 +51,7 @@ func TestPreheat(t *testing.T) {
 	}
 
 	succeeded := n.waitPreheat(t, client, img.nydus)
-	assert.Equal(t, nydussnapshotterv1.ImageState_SUCCEEDED, succeeded.GetState(), succeeded.GetDescription())
+	assert.Equal(t, nydussnapshotterv1.ImageState_SUCCEEDED, succeeded.GetState())
 	assert.Nil(t, succeeded.Description)
 
 	manifest, err := images.Manifest(n.ctx, n.client.ContentStore(), pulled.Target(), pulled.Platform())
@@ -70,8 +70,8 @@ func TestPreheat(t *testing.T) {
 	for _, blob := range succeeded.GetBlobs() {
 		blobs = append(blobs, blob.GetDigest())
 		contentLength += blob.GetContentLength()
-		assert.True(t, blob.GetIsFinished(), blob.GetDigest())
-		assert.Equal(t, blob.GetContentLength(), blob.GetFinishedContentLength(), blob.GetDigest())
+		assert.True(t, blob.GetIsFinished())
+		assert.Equal(t, blob.GetContentLength(), blob.GetFinishedContentLength())
 	}
 	assert.NotEmpty(t, layers)
 	assert.ElementsMatch(t, layers, blobs)
@@ -101,22 +101,22 @@ func TestPreheatRejected(t *testing.T) {
 	client := n.preheats(t)
 
 	_, err := client.PreheatImage(n.ctx, n.preheatRequest(img.oci, "nydus", "secret"))
-	assert.Equal(t, codes.FailedPrecondition, status.Code(err), err)
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 
 	_, err = client.PreheatImage(n.ctx, n.preheatRequest(img.nydus, "nydus", "secret"))
-	assert.Equal(t, codes.NotFound, status.Code(err), err)
+	assert.Equal(t, codes.NotFound, status.Code(err))
 
 	_, err = client.PreheatImage(n.ctx, &nydussnapshotterv1.PreheatImageRequest{Image: img.oci, Namespace: &n.namespace})
-	assert.Equal(t, codes.InvalidArgument, status.Code(err), err)
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 
 	_, err = client.StatImage(n.ctx, n.statRequest(img.oci))
-	assert.Equal(t, codes.FailedPrecondition, status.Code(err), err)
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 
 	_, err = client.StatImage(n.ctx, n.statRequest(img.nydus))
-	assert.Equal(t, codes.NotFound, status.Code(err), err)
+	assert.Equal(t, codes.NotFound, status.Code(err))
 
 	_, err = client.StatImage(n.ctx, &nydussnapshotterv1.StatImageRequest{Namespace: &n.namespace})
-	assert.Equal(t, codes.InvalidArgument, status.Code(err), err)
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 }
 
 func (n *node) preheats(t *testing.T) nydussnapshotterv1.NydusSnapshotterClient {

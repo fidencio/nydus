@@ -3,10 +3,6 @@ run:
   modules-download-mode: readonly
 linters:
   default: none
-  # The linters containerd and dragonfly enable, refer to
-  # https://github.com/containerd/containerd/blob/main/.golangci.yml. revive
-  # and staticcheck hold doc comments and names to Go's standard, refer to
-  # https://go.dev/doc/comment and https://go.dev/wiki/CodeReviewComments.
   enable:
     - bodyclose
     - copyloopvar
@@ -38,13 +34,11 @@ linters:
       - legacy
       - std-error-handling
     rules:
-      # Table test expect funcs name every parameter, used or not.
       - linters:
           - revive
         text: unused-parameter
     paths:
-      # A verbatim copy of containerd's internal/kmutex.
-      - internal/util/kmutex
+      - internal/kmutex
 formatters:
   enable:
     - gci
@@ -54,6 +48,7 @@ formatters:
       sections:
         - standard
         - default
+        - prefix(d7y.io/api)
         - prefix(github.com/dragonflyoss/nydus/nydus-snapshotter)
   exclusions:
     generated: lax

@@ -81,9 +81,6 @@ func newInstallNode(t *testing.T) *installNode {
 		t.FailNow()
 	}
 
-	// The installer runs in a root of its own laid out as its image, with
-	// the node's root at /host as in the DaemonSet. The stub of nydus is a
-	// shell script, so the root borrows the node's shell and libraries.
 	n.exec(t, "mkdir", "-p", installerRoot+filepath.Dir(nydusSnapshotterBinary), installerRoot+hostUnitDir,
 		installerRoot+filepath.Dir(hostConfig), tokenDir, installerRoot+"/host",
 		installerRoot+"/usr/bin", installerRoot+"/usr/lib", installerRoot+"/usr/lib64")

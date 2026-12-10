@@ -19,11 +19,10 @@ import (
 
 	continuityfs "github.com/containerd/continuity/fs"
 	"github.com/containerd/log"
-	"k8s.io/client-go/kubernetes"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kube"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/util/kubeutil"
 )
 
 const (
@@ -78,7 +77,7 @@ type Installer struct {
 
 	// kubeClient is the client of the API server the node is labeled
 	// through, nil without installer.node_label.enable.
-	kubeClient kubernetes.Interface
+	kubeClient *kube.Client
 }
 
 // New returns an installer that drives the host's units through systemd. The
@@ -104,7 +103,7 @@ func New(cfg *config.Config, systemd systemd.Systemd) (*Installer, error) {
 	// A client that cannot be built stops the installer before it touches the
 	// host.
 	if cfg.Installer.NodeLabel.Enable {
-		kubeClient, err := kubeutil.NewClient(cfg.Installer.ServiceAccountPath)
+		kubeClient, err := kube.New(cfg.Installer.ServiceAccountPath)
 		if err != nil {
 			return nil, err
 		}

@@ -63,6 +63,30 @@ const (
 	mountKindUnlabelledNydusChain
 )
 
+// String returns the human-readable name of mountKind.
+func (m mountKind) String() string {
+	switch m {
+	case mountKindUnpackingNydusDataLayer:
+		return "unpacking_nydus_data_layer"
+	case mountKindUnpackingNydusBootstrapLayer:
+		return "unpacking_nydus_bootstrap_layer"
+	case mountKindUnpackingOCILayer:
+		return "unpacking_oci_layer"
+	case mountKindNydusContainer:
+		return "nydus_container"
+	case mountKindNydusReadOnlyView:
+		return "nydus_read_only_view"
+	case mountKindOCIContainer:
+		return "oci_container"
+	case mountKindOCIReadOnlyView:
+		return "oci_read_only_view"
+	case mountKindUnlabelledNydusChain:
+		return "unlabelled_nydus_chain"
+	default:
+		return fmt.Sprintf("unknown(%d)", int(m))
+	}
+}
+
 // mountSpec describes how a snapshot should be mounted.
 type mountSpec struct {
 	// kind is the resolved mountKind from the Snapshot Types table.
@@ -130,7 +154,7 @@ func (s *snapshotter) resolveActiveMounts(ctx context.Context, snap storage.Snap
 	case mountKindUnpackingOCILayer, mountKindOCIContainer:
 		return s.buildActiveMounts(snap, spec.lowerDirs), nil
 	default:
-		return nil, fmt.Errorf("unexpected active mount kind %d: %w", spec.kind, errdefs.ErrFailedPrecondition)
+		return nil, fmt.Errorf("unexpected active mount kind %s: %w", spec.kind, errdefs.ErrFailedPrecondition)
 	}
 }
 
@@ -192,7 +216,7 @@ func (s *snapshotter) resolveViewMounts(ctx context.Context, snap storage.Snapsh
 	case mountKindOCIReadOnlyView:
 		return s.buildViewMounts(snap, spec.lowerDirs), nil
 	default:
-		return nil, fmt.Errorf("unexpected view mount kind %d: %w", spec.kind, errdefs.ErrFailedPrecondition)
+		return nil, fmt.Errorf("unexpected view mount kind %s: %w", spec.kind, errdefs.ErrFailedPrecondition)
 	}
 }
 

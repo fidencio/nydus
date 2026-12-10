@@ -129,6 +129,7 @@ func (f *file) write(containerPath string) (err error) {
 	// A temporary file left behind would keep a full disk full.
 	defer func() {
 		if err != nil {
+			// Best-effort cleanup on failure so the primary write error is returned.
 			_ = dst.Close()
 			_ = os.Remove(tmp)
 			err = fmt.Errorf("write %s: %w", containerPath, err)

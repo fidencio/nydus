@@ -360,8 +360,8 @@ func TestFile_write(t *testing.T) {
 					t.Skip("mounts with CAP_SYS_ADMIN")
 				}
 
-				if err != nil {
-					t.Fatal(err)
+				if !assert.NoError(t, err) {
+					t.FailNow()
 				}
 
 				t.Cleanup(func() { assert.NoError(t, unix.Unmount(filepath.Dir(target), unix.MNT_DETACH)) })
@@ -487,8 +487,8 @@ func TestInstaller_syncConfig(t *testing.T) {
 			mockSystemd.EXPECT().EnableUnitFiles(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 			mockSystemd.EXPECT().RestartUnit(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 			i, err := New(cfg, mockSystemd)
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
 			assert.NoError(t, i.install(t.Context()))
@@ -563,8 +563,8 @@ func TestInstaller_removeRestartRequiredFile(t *testing.T) {
 			tc.prepare(t)
 
 			i, err := New(config.New(), nil)
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
 			tc.expect(t, i.removeRestartRequiredFile())

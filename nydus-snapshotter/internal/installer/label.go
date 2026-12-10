@@ -16,10 +16,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
-
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/util/kubeutil"
 )
 
 const (
@@ -74,7 +71,7 @@ func (i *Installer) syncNodeLabel(ctx context.Context) error {
 // label differs, so a label changed behind the installer is put right. A
 // label of another value is not the installer's, and is put right too.
 func (i *Installer) addNodeLabel(ctx context.Context) error {
-	value, _, err := i.nodeLabel(ctx)
+	value, _, err := i.kubeClient.NodeLabel(ctx, i.nodeName, NodeLabel)
 	if err != nil {
 		return err
 	}
@@ -83,7 +80,7 @@ func (i *Installer) addNodeLabel(ctx context.Context) error {
 		return nil
 	}
 
-	if err := kubeutil.AddNodeLabel(ctx, i.kubeClient, i.nodeName, NodeLabel, nodeLabelValue); err != nil {
+	if err := i.kubeClient.AddNodeLabel(ctx, i.nodeName, NodeLabel, nodeLabelValue); err != nil {
 		return err
 	}
 
@@ -94,7 +91,7 @@ func (i *Installer) addNodeLabel(ctx context.Context) error {
 // removeNodeLabel removes NodeLabel from the node, which is patched only
 // when it carries the label.
 func (i *Installer) removeNodeLabel(ctx context.Context) error {
-	_, labeled, err := i.nodeLabel(ctx)
+	_, labeled, err := i.kubeClient.NodeLabel(ctx, i.nodeName, NodeLabel)
 	if err != nil {
 		return err
 	}
@@ -103,25 +100,12 @@ func (i *Installer) removeNodeLabel(ctx context.Context) error {
 		return nil
 	}
 
-	if err := kubeutil.RemoveNodeLabel(ctx, i.kubeClient, i.nodeName, NodeLabel); err != nil {
+	if err := i.kubeClient.RemoveNodeLabel(ctx, i.nodeName, NodeLabel); err != nil {
 		return err
 	}
 
 	log.G(ctx).Info("removed node label")
 	return nil
-}
-
-// nodeLabel returns the value of NodeLabel on the node and whether the node
-// carries it. A read at resource version 0 is answered from the cache of the
-// API server; a stale answer costs one patch that changes nothing.
-func (i *Installer) nodeLabel(ctx context.Context) (string, bool, error) {
-	node, err := i.kubeClient.CoreV1().Nodes().Get(ctx, i.nodeName, metav1.GetOptions{ResourceVersion: "0"})
-	if err != nil {
-		return "", false, fmt.Errorf("get node %s: %w", i.nodeName, err)
-	}
-
-	value, labeled := node.Labels[NodeLabel]
-	return value, labeled, nil
 }
 
 // waitForNydusSnapshotter waits for the snapshotter to serve, so the node is

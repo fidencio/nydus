@@ -31,6 +31,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kube"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd/mocks"
 )
 
@@ -276,8 +277,8 @@ func TestInstaller_syncNodeLabel(t *testing.T) {
 			} {
 				assert.NoError(t, os.MkdirAll(filepath.Join(hostRootMount, filepath.Dir(socket)), 0o755))
 				listener, err := net.Listen("unix", filepath.Join(hostRootMount, socket))
-				if err != nil {
-					t.Fatal(err)
+				if !assert.NoError(t, err) {
+					t.FailNow()
 				}
 
 				server := grpc.NewServer()
@@ -288,11 +289,11 @@ func TestInstaller_syncNodeLabel(t *testing.T) {
 
 			client := fake.NewClientset(tc.nodes...)
 			i, err := New(config.New(), nil)
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
-			i.nodeName, i.kubeClient = mockNodeName, client
+			i.nodeName, i.kubeClient = mockNodeName, kube.NewWithClientset(client)
 			tc.mock(t, i, client, snapshotter, containerd)
 			client.ClearActions()
 
@@ -411,8 +412,8 @@ func TestInstaller_checkNydusSnapshotterReady(t *testing.T) {
 			} {
 				assert.NoError(t, os.MkdirAll(filepath.Join(hostRootMount, filepath.Dir(socket)), 0o755))
 				listener, err := net.Listen("unix", filepath.Join(hostRootMount, socket))
-				if err != nil {
-					t.Fatal(err)
+				if !assert.NoError(t, err) {
+					t.FailNow()
 				}
 
 				server := grpc.NewServer()
@@ -425,8 +426,8 @@ func TestInstaller_checkNydusSnapshotterReady(t *testing.T) {
 			tc.mock(t, cfg, snapshotter, containerd)
 
 			i, err := New(cfg, nil)
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
 			tc.expect(t, i.checkNydusSnapshotterReady(t.Context()))
@@ -468,8 +469,8 @@ func TestInstaller_waitForNydusSnapshotter(t *testing.T) {
 			assert.NoError(t, os.RemoveAll(hostRootMount))
 			assert.NoError(t, os.MkdirAll(filepath.Join(hostRootMount, filepath.Dir(config.DefaultGRPCAddr)), 0o755))
 			listener, err := net.Listen("unix", filepath.Join(hostRootMount, config.DefaultGRPCAddr))
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
 			snapshotter := health.NewServer()
@@ -480,8 +481,8 @@ func TestInstaller_waitForNydusSnapshotter(t *testing.T) {
 			t.Cleanup(server.Stop)
 
 			i, err := New(config.New(), nil)
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
@@ -598,8 +599,8 @@ func TestInstaller_Run_nodeLabel(t *testing.T) {
 			} {
 				assert.NoError(t, os.MkdirAll(filepath.Join(hostRootMount, filepath.Dir(socket)), 0o755))
 				listener, err := net.Listen("unix", filepath.Join(hostRootMount, socket))
-				if err != nil {
-					t.Fatal(err)
+				if !assert.NoError(t, err) {
+					t.FailNow()
 				}
 
 				server := grpc.NewServer()
@@ -622,12 +623,12 @@ func TestInstaller_Run_nodeLabel(t *testing.T) {
 			cfg.Installer.SyncInterval = 10 * time.Millisecond
 			cfg.Installer.Registries.Enable = true
 			i, err := New(cfg, mockSystemd)
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
 			cfg.Installer.NodeLabel.Enable = tc.nodeLabel
-			i.nodeName, i.kubeClient = mockNodeName, client
+			i.nodeName, i.kubeClient = mockNodeName, kube.NewWithClientset(client)
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()

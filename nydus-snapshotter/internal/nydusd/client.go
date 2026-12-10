@@ -146,6 +146,7 @@ func (c *client) CheckHealth(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 
+	// Drain any trailing body before close; the status already proved success.
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }
@@ -198,6 +199,7 @@ func (c *client) UpdateBasicAuth(ctx context.Context, auth string) error {
 	}
 	defer resp.Body.Close()
 
+	// Drain any trailing body before close; the status already proved success.
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }

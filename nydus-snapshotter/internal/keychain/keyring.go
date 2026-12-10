@@ -58,6 +58,7 @@ func (k *keyring) add(source string, auths map[string]authConfig) {
 func (k *keyring) lookup(target registryKey) []credential {
 	var keys []registryKey
 	for key := range k.credentials {
+		// Keys are pre-parsed; a malformed glob pattern simply does not match.
 		if matched, _ := key.matches(target); matched {
 			keys = append(keys, key)
 		}

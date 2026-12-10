@@ -94,8 +94,8 @@ func TestInstaller_nydusBinaryVersion(t *testing.T) {
 			}
 
 			i, err := New(config.New(), nil)
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
 			version, err := i.nydusBinaryVersion(t.Context())
@@ -303,8 +303,8 @@ func TestInstaller_switchNydusBinaryVersion(t *testing.T) {
 					t.Skip("mounts with CAP_SYS_ADMIN")
 				}
 
-				if err != nil {
-					t.Fatal(err)
+				if !assert.NoError(t, err) {
+					t.FailNow()
 				}
 
 				t.Cleanup(func() { assert.NoError(t, unix.Unmount(filepath.Join(versionsDir, "1.0.0"), unix.MNT_DETACH)) })
@@ -334,8 +334,8 @@ func TestInstaller_switchNydusBinaryVersion(t *testing.T) {
 			tc.prepare(t, versionsDir, link)
 
 			i, err := New(cfg, nil)
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
 			tc.expect(t, versionsDir, link, i.switchNydusBinaryVersion(t.Context(), mockVersion))

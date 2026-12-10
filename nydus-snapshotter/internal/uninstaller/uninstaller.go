@@ -10,19 +10,13 @@ package uninstaller
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/containerd/log"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/tools/pager"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/installer"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/util/kubeutil"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kube"
 )
 
 // Uninstaller removes what the installers left in the cluster: the
@@ -31,14 +25,14 @@ import (
 type Uninstaller struct {
 	// kubeClient is the client of the API server the nodes are listed and
 	// patched through.
-	kubeClient kubernetes.Interface
+	kubeClient *kube.Client
 }
 
 // New returns an uninstaller that reaches the API server with the service
 // account of the Pod. A client that cannot be built stops the uninstaller
 // before it touches the cluster.
 func New(cfg *config.Config) (*Uninstaller, error) {
-	kubeClient, err := kubeutil.NewClient(cfg.Installer.ServiceAccountPath)
+	kubeClient, err := kube.New(cfg.Installer.ServiceAccountPath)
 	if err != nil {
 		return nil, err
 	}
@@ -53,27 +47,16 @@ func New(cfg *config.Config) (*Uninstaller, error) {
 //	installer stops ─▶ label kept, the next installer Pod takes it over
 //	helm uninstall ──▶ post-delete hook ─▶ Run ─▶ label removed
 func (u *Uninstaller) Run(ctx context.Context) error {
-	// List in pages, so the labeled nodes of a large cluster are never held
-	// at once.
-	nodes := pager.New(func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
-		return u.kubeClient.CoreV1().Nodes().List(ctx, opts)
-	})
-
 	// A node that fails does not hold up the others.
 	var errs []error
-	if err := nodes.EachListItem(ctx, metav1.ListOptions{LabelSelector: installer.NodeLabel}, func(obj runtime.Object) error {
-		node, err := meta.Accessor(obj)
-		if err != nil {
-			return err
-		}
-
-		if err := u.removeNodeLabel(ctx, node.GetName()); err != nil {
+	if err := u.kubeClient.WalkLabeledNodes(ctx, installer.NodeLabel, func(name string) error {
+		if err := u.removeNodeLabel(ctx, name); err != nil {
 			errs = append(errs, err)
 		}
 
 		return nil
 	}); err != nil {
-		return fmt.Errorf("list labeled nodes: %w", err)
+		return err
 	}
 
 	return errors.Join(errs...)
@@ -82,7 +65,7 @@ func (u *Uninstaller) Run(ctx context.Context) error {
 // removeNodeLabel removes installer.NodeLabel from a node. A node deleted
 // since it was listed has no label left to remove.
 func (u *Uninstaller) removeNodeLabel(ctx context.Context, name string) error {
-	if err := kubeutil.RemoveNodeLabel(ctx, u.kubeClient, name, installer.NodeLabel); err != nil {
+	if err := u.kubeClient.RemoveNodeLabel(ctx, name, installer.NodeLabel); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}

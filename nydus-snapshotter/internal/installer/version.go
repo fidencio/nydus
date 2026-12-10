@@ -63,9 +63,10 @@ func (i *Installer) switchNydusBinaryVersion(ctx context.Context, version string
 		return err
 	}
 
+	hostTarget := filepath.Join(nydusBinaryVersionsDir, version, filepath.Base(nydusBinary))
+
 	// A path that is no link, such as a binary put there by hand or nothing
 	// yet, has no previous version and is replaced.
-	hostTarget := filepath.Join(nydusBinaryVersionsDir, version, filepath.Base(nydusBinary))
 	previousTarget, _ := os.Readlink(containerLink)
 	if previousTarget == hostTarget {
 		return nil

@@ -23,12 +23,12 @@ import (
 type fuseDriver struct{}
 
 // Name returns the driver name a daemon's record holds.
-func (*fuseDriver) Name() string {
+func (f *fuseDriver) Name() string {
 	return config.DriverFUSE
 }
 
 // Args returns the daemon's arguments after the nydus binary.
-func (*fuseDriver) Args(opts Options) []string {
+func (f *fuseDriver) Args(opts Options) []string {
 	return []string{
 		"fuse",
 		"--bootstrap", opts.BootstrapPath,
@@ -44,7 +44,7 @@ func (*fuseDriver) Args(opts Options) []string {
 // Mounted reports whether mountpoint is mounted with FUSE. mountinfo lists
 // resolved paths, so the mountpoint's parent is resolved first; never the
 // mountpoint itself, whose lstat fails or hangs on a dead FUSE server.
-func (*fuseDriver) Mounted(mountpoint string) (bool, error) {
+func (f *fuseDriver) Mounted(mountpoint string) (bool, error) {
 	parent, err := filepath.EvalSymlinks(filepath.Dir(mountpoint))
 	if err != nil {
 		return false, fmt.Errorf("resolve mountpoint: %w", err)
@@ -68,7 +68,7 @@ func (*fuseDriver) Mounted(mountpoint string) (bool, error) {
 // Unmount detaches what a mount left behind once the daemon stopped, a stale
 // mount included; an absent mount is not an error. A lazy detach never blocks
 // on a dead FUSE server.
-func (*fuseDriver) Unmount(mountpoint string) error {
+func (f *fuseDriver) Unmount(mountpoint string) error {
 	// Detach every stacked mount, until none is left.
 	for {
 		err := unix.Unmount(mountpoint, unix.MNT_DETACH)

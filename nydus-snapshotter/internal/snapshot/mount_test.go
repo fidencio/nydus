@@ -210,3 +210,63 @@ func TestSnapshotter_Mounts(t *testing.T) {
 		})
 	}
 }
+
+func TestMountKind_String(t *testing.T) {
+	tests := []struct {
+		name string
+		kind mountKind
+		want string
+	}{
+		{
+			name: "unknown",
+			kind: mountKindUnknown,
+			want: "unknown(0)",
+		},
+		{
+			name: "unpacking nydus data layer",
+			kind: mountKindUnpackingNydusDataLayer,
+			want: "unpacking_nydus_data_layer",
+		},
+		{
+			name: "unpacking nydus bootstrap layer",
+			kind: mountKindUnpackingNydusBootstrapLayer,
+			want: "unpacking_nydus_bootstrap_layer",
+		},
+		{
+			name: "unpacking oci layer",
+			kind: mountKindUnpackingOCILayer,
+			want: "unpacking_oci_layer",
+		},
+		{
+			name: "nydus container",
+			kind: mountKindNydusContainer,
+			want: "nydus_container",
+		},
+		{
+			name: "nydus read only view",
+			kind: mountKindNydusReadOnlyView,
+			want: "nydus_read_only_view",
+		},
+		{
+			name: "oci container",
+			kind: mountKindOCIContainer,
+			want: "oci_container",
+		},
+		{
+			name: "oci read only view",
+			kind: mountKindOCIReadOnlyView,
+			want: "oci_read_only_view",
+		},
+		{
+			name: "unlabelled nydus chain",
+			kind: mountKindUnlabelledNydusChain,
+			want: "unlabelled_nydus_chain",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.kind.String())
+		})
+	}
+}

@@ -98,8 +98,8 @@ func TestInstaller_syncKubeconfig(t *testing.T) {
 			host: "10.96.0.1",
 			prepare: func(t *testing.T, cfg *config.Config) {
 				i, err := New(cfg, nil)
-				if err != nil {
-					t.Fatal(err)
+				if !assert.NoError(t, err) {
+					t.FailNow()
 				}
 
 				assert.NoError(t, i.syncKubeconfig(t.Context()))
@@ -204,8 +204,8 @@ func TestInstaller_syncKubeconfig(t *testing.T) {
 			tc.prepare(t, cfg)
 
 			i, err := New(cfg, nil)
-			if err != nil {
-				t.Fatal(err)
+			if !assert.NoError(t, err) {
+				t.FailNow()
 			}
 
 			tc.expect(t, i.syncKubeconfig(t.Context()))

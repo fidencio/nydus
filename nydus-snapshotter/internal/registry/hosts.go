@@ -289,7 +289,8 @@ func (h *Hosts) defaultEndpoint(host string) *Endpoint {
 	}
 
 	// Localhost speaks plain HTTP on a non-TLS port and skips verification
-	// otherwise, as containerd's ConfigureHosts does.
+	// otherwise, as containerd's ConfigureHosts does. SplitHostPort fails with
+	// an empty port when host has no port, which falls into the TLS branch.
 	_, port, _ := net.SplitHostPort(host)
 	if port == "" || port == "443" {
 		return &Endpoint{Addr: "https://" + host, SkipVerify: true}
