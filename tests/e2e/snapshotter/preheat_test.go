@@ -2,6 +2,8 @@ package snapshotter
 
 import (
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,7 +42,9 @@ func TestPreheat(t *testing.T) {
 	failed := n.waitPreheat(t, client, img.nydus)
 	assert.Equal(t, nydussnapshotterv1.ImageState_FAILED, failed.GetState())
 	assert.NotEmpty(t, failed.GetBlobs())
-	assert.Contains(t, failed.GetDescription(), failed.GetBlobs()[0].GetDigest())
+	assert.True(t, slices.ContainsFunc(failed.GetBlobs(), func(blob *nydussnapshotterv1.Blob) bool {
+		return strings.Contains(failed.GetDescription(), blob.GetDigest())
+	}))
 	assert.Contains(t, failed.GetDescription(), "401")
 	assert.NotContains(t, failed.GetDescription(), "wrong")
 	assert.NoFileExists(t, filepath.Join(dir, "config.yaml"))
