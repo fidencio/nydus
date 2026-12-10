@@ -1521,7 +1521,6 @@ junk: 1
         assert!(serde_yaml::from_str::<Config>(yaml).is_err());
     }
 
-    /// A throwaway self-signed test CA (CN=nydus-test-ca, 1-day validity).
     const TEST_CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
 MIIBhjCCASugAwIBAgIUMNliJgii9SrYpkxqWpnEufwCqJkwCgYIKoZIzj0EAwIw
 GDEWMBQGA1UEAwwNbnlkdXMtdGVzdC1jYTAeFw0yNjA4MTQwNTI1MTJaFw0yNjA4
@@ -1553,7 +1552,6 @@ Y+f+/xlWpHEkSQ==
     #[test]
     fn load_ca_certs_der_loads_multiple_files_and_bundles() {
         let mut bundle = tempfile::NamedTempFile::new().unwrap();
-        // Two concatenated certificates parse as a bundle.
         write!(bundle, "{TEST_CA_CERT_PEM}{TEST_CA_CERT_PEM}").unwrap();
 
         let mut extra = tempfile::NamedTempFile::new().unwrap();

@@ -182,13 +182,13 @@ mod tests {
 
     #[test]
     fn preheat_parses_the_bootstrap_the_config_and_the_state_file() {
-        let cmd = PreheatCommand::try_parse_from(["preheat"].into_iter().chain(FLAGS)).unwrap();
+        let command = PreheatCommand::try_parse_from(["preheat"].into_iter().chain(FLAGS)).unwrap();
 
-        assert_eq!(cmd.bootstrap, Path::new("/tmp/bootstrap"));
-        assert_eq!(cmd.config, Path::new("/tmp/config.yaml"));
-        assert_eq!(cmd.state_file, Path::new("/tmp/state.json"));
-        assert_eq!(cmd.log_level, Level::INFO);
-        assert_eq!(cmd.log_max_files, 6);
+        assert_eq!(command.bootstrap, Path::new("/tmp/bootstrap"));
+        assert_eq!(command.config, Path::new("/tmp/config.yaml"));
+        assert_eq!(command.state_file, Path::new("/tmp/state.json"));
+        assert_eq!(command.log_level, Level::INFO);
+        assert_eq!(command.log_max_files, 6);
     }
 
     #[test]
@@ -243,7 +243,7 @@ mod tests {
                 config.replace("CACHE", cache_dir.to_str().unwrap()),
             )
             .unwrap();
-            let cmd = PreheatCommand::try_parse_from([
+            let command = PreheatCommand::try_parse_from([
                 "preheat",
                 "--bootstrap",
                 dir.path().join("bootstrap").to_str().unwrap(),
@@ -254,7 +254,7 @@ mod tests {
             ])
             .unwrap();
 
-            let err = cmd.run().unwrap_err();
+            let err = command.run().unwrap_err();
 
             let status: serde_json::Value =
                 serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();

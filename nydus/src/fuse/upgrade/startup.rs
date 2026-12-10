@@ -103,7 +103,7 @@ impl Frontend for FuseFrontend {
     type Control = SessionRuntimeHandle;
 
     fn check_cancelled(&self) -> Result<()> {
-        if self.shutdown.load(Ordering::Relaxed) {
+        if self.shutdown.load(Ordering::Acquire) {
             return Err(Error::Runtime("FUSE startup cancelled".into()));
         }
         Ok(())

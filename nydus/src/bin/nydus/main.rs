@@ -197,24 +197,24 @@ impl Command {
 
     pub fn execute(self) -> Result<()> {
         match self {
-            Self::Build(cmd) => cmd.execute(),
-            Self::Repack(cmd) => cmd.execute(),
-            Self::Export(cmd) => cmd.execute(),
-            Self::Check(cmd) => cmd.execute(),
-            Self::Merge(cmd) => cmd.execute(),
-            Self::Optimize(cmd) => cmd.execute(),
-            Self::Preheat(cmd) => cmd.execute(),
-            Self::Fuse(cmd) => cmd.execute(),
+            Self::Build(command) => command.execute(),
+            Self::Repack(command) => command.execute(),
+            Self::Export(command) => command.execute(),
+            Self::Check(command) => command.execute(),
+            Self::Merge(command) => command.execute(),
+            Self::Optimize(command) => command.execute(),
+            Self::Preheat(command) => command.execute(),
+            Self::Fuse(command) => command.execute(),
             #[cfg(feature = "ublk")]
-            Self::Ublk(cmd) => cmd.execute(),
+            Self::Ublk(command) => command.execute(),
             #[cfg(feature = "uffd")]
-            Self::Uffd(cmd) => cmd.execute(),
+            Self::Uffd(command) => command.execute(),
             #[cfg(feature = "fanotify")]
-            Self::Fanotify(cmd) => cmd.execute(),
+            Self::Fanotify(command) => command.execute(),
             #[cfg(feature = "nbd")]
-            Self::Nbd(cmd) => cmd.execute(),
+            Self::Nbd(command) => command.execute(),
             #[cfg(feature = "fileio")]
-            Self::Fileio(cmd) => cmd.execute(),
+            Self::Fileio(command) => command.execute(),
         }
     }
 }

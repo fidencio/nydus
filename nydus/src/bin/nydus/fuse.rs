@@ -154,7 +154,7 @@ impl FuseCommand {
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = shutdown.clone();
         let signal_thread = signal::spawn_signal_thread("fuse", signals, move || {
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
         })?;
         let result = self.run(shutdown);
         signal_thread.shutdown()?;
@@ -365,7 +365,7 @@ impl FuseCommand {
 
         // The filesystem is unmounted: wind down the detached prefetch thread.
         if let Some(interrupt) = prefetch_interrupt {
-            interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
+            interrupt.store(true, Ordering::Release);
         }
 
         result

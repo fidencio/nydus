@@ -122,30 +122,43 @@ pub fn init_tracing(
 /// https://www.freedesktop.org/software/systemd/man/latest/daemon.html.
 ///
 /// It returns no guard, the journal layer writes an event when it is logged.
+/// Returns `Unsupported` on non-Linux targets.
 pub fn init_journald_tracing(name: &str, log_level: Level) -> io::Result<Vec<WorkerGuard>> {
-    // Setup journald layer, the one step that can fail.
-    let journald_logging_layer = tracing_journald::layer()
-        .map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("failed to connect to the systemd journal: {err}"),
-            )
-        })?
-        .with_syslog_identifier(name.to_string());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (name, log_level);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "systemd journal logging is only supported on Linux",
+        ))
+    }
 
-    // Setup env filter for log level.
-    let env_filter = EnvFilter::from_default_env().add_directive(log_level.into());
-    let subscriber = Registry::default()
-        .with(env_filter)
-        .with(journald_logging_layer);
-    // try_init: a process only installs one global subscriber; tolerate an
-    // existing one so repeated init calls (e.g. tests sharing a binary) work.
-    let _ = subscriber.try_init();
+    #[cfg(target_os = "linux")]
+    {
+        // Setup journald layer, the one step that can fail.
+        let journald_logging_layer = tracing_journald::layer()
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("failed to connect to the systemd journal: {err}"),
+                )
+            })?
+            .with_syslog_identifier(name.to_string());
 
-    std::panic::set_hook(Box::new(tracing_panic::panic_hook));
-    info!("tracing initialized journald, level: {}", log_level);
+        // Setup env filter for log level.
+        let env_filter = EnvFilter::from_default_env().add_directive(log_level.into());
+        let subscriber = Registry::default()
+            .with(env_filter)
+            .with(journald_logging_layer);
+        // try_init: a process only installs one global subscriber; tolerate an
+        // existing one so repeated init calls (e.g. tests sharing a binary) work.
+        let _ = subscriber.try_init();
 
-    Ok(vec![])
+        std::panic::set_hook(Box::new(tracing_panic::panic_hook));
+        info!("tracing initialized journald, level: {}", log_level);
+
+        Ok(vec![])
+    }
 }
 
 /// Initializes the tracing system for command line tools, which logs to
@@ -224,6 +237,7 @@ mod tests {
         assert!(err.to_string().contains("failed to create log directory"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn init_journald_tracing_returns_no_guards_or_fails_without_a_journal() {
         match init_journald_tracing("test-service", Level::INFO) {
@@ -232,5 +246,12 @@ mod tests {
                 .to_string()
                 .contains("failed to connect to the systemd journal")),
         }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn init_journald_tracing_returns_unsupported_outside_linux() {
+        let err = init_journald_tracing("test-service", Level::INFO).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 }

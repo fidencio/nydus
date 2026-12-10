@@ -84,7 +84,7 @@ impl Notifier {
                 let stop = stop.clone();
                 move || loop {
                     thread::park_timeout(interval);
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Acquire) {
                         break;
                     }
 
@@ -122,7 +122,7 @@ pub struct Watchdog {
 /// Implements the stop of the keep-alive thread.
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             if thread.join().is_err() {
@@ -205,9 +205,9 @@ mod tests {
 
     #[test]
     fn notifier_sends_each_state_as_one_datagram() {
-        let test_cases: Vec<(fn(&Notifier), &str)> = vec![
-            (Notifier::ready, "READY=1"),
-            (Notifier::stopping, "STOPPING=1"),
+        let test_cases = [
+            (Notifier::ready as fn(&Notifier), "READY=1"),
+            (Notifier::stopping as fn(&Notifier), "STOPPING=1"),
         ];
 
         for (notify, expected) in test_cases {

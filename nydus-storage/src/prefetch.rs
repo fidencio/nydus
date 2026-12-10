@@ -29,19 +29,31 @@ use crate::cache::BlobCaches;
 ///
 /// A blob whose prefetch fails is logged and skipped; the backend itself
 /// retries a read it could not serve once, hours later.
-/// [`Self::with_observer`] hands every result to a caller that needs all of
+/// [`Self::observer`] hands every result to a caller that needs all of
 /// them, as `nydus preheat` does without a mount.
 pub struct BlobPrefetcher {
+    /// The blob caches populated during prefetch.
     caches: Arc<BlobCaches>,
+
+    /// The priority-ordered blob indexes to prefetch.
     blob_indexes: Vec<u16>,
+
+    /// The maximum number of blobs prefetched concurrently.
     concurrent_blob_count: usize,
+
+    /// The maximum number of concurrent range requests per blob.
     concurrent_request_count: usize,
+
+    /// The configured prefetch scope.
     scope: PrefetchScope,
-    /// Per-blob prefetch timeout; `0s` disables the bound.
+
+    /// The per-blob prefetch timeout; `0s` disables the bound.
     timeout: Duration,
-    /// Cooperative interrupt flag: once raised, no new prefetch work is started.
+
+    /// The cooperative interrupt flag: once raised, no new prefetch work is started.
     interrupt: Arc<AtomicBool>,
-    /// Observer of every blob's prefetch result, see [`Self::with_observer`].
+
+    /// The observer of every blob's prefetch result, refer to [`Self::observer`].
     observer: Option<PrefetchObserver>,
 }
 
@@ -49,6 +61,7 @@ pub struct BlobPrefetcher {
 /// of its prefetch.
 type PrefetchObserver = Arc<dyn Fn(u16, &io::Result<()>) + Send + Sync>;
 
+/// Implements the blob prefetcher.
 impl BlobPrefetcher {
     /// `blob_indexes` is typically the priority-ordered result of
     /// `ErofsReader::prefetch_blob_indexes`, and `caches` the matching cache
@@ -77,7 +90,8 @@ impl BlobPrefetcher {
     /// thread that prefetched the blob. With the interrupt flag, a caller that
     /// needs every blob can stop at the first one that fails instead of
     /// having it skipped.
-    pub fn with_observer(
+    #[must_use]
+    pub fn observer(
         mut self,
         observer: impl Fn(u16, &io::Result<()>) + Send + Sync + 'static,
     ) -> Self {
@@ -106,7 +120,7 @@ impl BlobPrefetcher {
     /// concurrently in priority order. Per-blob failures are logged and skipped.
     pub fn run(self) {
         if self.scope == PrefetchScope::None
-            || self.interrupt.load(Ordering::Relaxed)
+            || self.interrupt.load(Ordering::Acquire)
             || self.blob_indexes.is_empty()
         {
             return;
@@ -131,7 +145,7 @@ impl BlobPrefetcher {
             let mut ondemand_blobs = Vec::new();
             let mut regular_blobs = Vec::new();
             for &blob_index in &self.blob_indexes {
-                if self.interrupt.load(Ordering::Relaxed) {
+                if self.interrupt.load(Ordering::Acquire) {
                     break;
                 }
 
@@ -156,7 +170,7 @@ impl BlobPrefetcher {
 
             // Phase 1: stream ondemand blobs sequentially in priority order.
             for blob_index in ondemand_blobs {
-                if self.interrupt.load(Ordering::Relaxed) {
+                if self.interrupt.load(Ordering::Acquire) {
                     break;
                 }
                 self.prefetch_blob(blob_index);
@@ -166,7 +180,7 @@ impl BlobPrefetcher {
         });
 
         // Phase 2: prefetch remaining blobs concurrently in priority order.
-        if self.interrupt.load(Ordering::Relaxed)
+        if self.interrupt.load(Ordering::Acquire)
             || scope != PrefetchScope::All
             || regular_blobs.is_empty()
         {
@@ -202,7 +216,7 @@ impl BlobPrefetcher {
                 thread::Builder::new()
                     .name(name.to_string())
                     .spawn_scoped(scope, move || loop {
-                        if self.interrupt.load(Ordering::Relaxed) {
+                        if self.interrupt.load(Ordering::Acquire) {
                             break;
                         }
 
@@ -501,7 +515,7 @@ mod tests {
         let results = Arc::new(Mutex::new(Vec::new()));
         let observed = results.clone();
         BlobPrefetcher::new(caches, vec![1, 2], 2, 1, PrefetchScope::All, Duration::ZERO)
-            .with_observer(move |blob_index, result| {
+            .observer(move |blob_index, result| {
                 observed.lock().unwrap().push((blob_index, result.is_ok()));
             })
             .run();
@@ -541,7 +555,7 @@ mod tests {
         let failed = Arc::new(Mutex::new(Vec::new()));
         let observed = failed.clone();
         prefetcher
-            .with_observer(move |blob_index, result| {
+            .observer(move |blob_index, result| {
                 if result.is_err() {
                     interrupt.store(true, Ordering::SeqCst);
                     observed.lock().unwrap().push(blob_index);

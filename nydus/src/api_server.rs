@@ -35,7 +35,10 @@ use crate::parse_unix_address;
 /// The endpoint and upgrade token of a frontend's control protocol.
 #[derive(Clone, Copy, Debug)]
 pub struct ControlProtocol {
+    /// The HTTP path that accepts control upgrades.
     pub path: &'static str,
+
+    /// The `Upgrade` header token selecting this protocol.
     pub token: &'static str,
 }
 
@@ -162,9 +165,13 @@ struct DaemonInfo {
 /// returns whether the server should stop accepting.
 pub(crate) type ControlHandler = Arc<dyn Fn(StdUnixStream, Vec<u8>) -> Result<bool> + Send + Sync>;
 
+/// A registered control upgrade protocol and its connection handler.
 #[derive(Clone)]
 pub(crate) struct ControlEndpoint {
+    /// The HTTP path and upgrade token of the control protocol.
     pub protocol: ControlProtocol,
+
+    /// The handler invoked for each upgraded control connection.
     pub handler: ControlHandler,
 }
 
@@ -194,11 +201,17 @@ struct ApiState {
 
 /// An HTTP listener, optionally owning its socket pathname.
 pub struct ApiServer {
+    /// The watch channel signaling the accept loop to stop.
     shutdown: watch::Sender<bool>,
+
+    /// The background thread running the API server runtime.
     handle: Option<JoinHandle<()>>,
+
+    /// The Unix socket path owned and removed on stop, when bound by [`Self::start`].
     socket_path: Option<PathBuf>,
 }
 
+/// Implements the HTTP API server.
 impl ApiServer {
     /// Starts an endpoint without control upgrades, `backend` answering the
     /// `/api/v1/backend/auth` routes when given.
@@ -291,6 +304,7 @@ impl ApiServer {
     }
 }
 
+/// Implements the stop of the API server on drop.
 impl Drop for ApiServer {
     fn drop(&mut self) {
         self.stop_inner();
@@ -349,8 +363,9 @@ async fn serve(
                     let state = state.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let handler =
-                            service_fn(move |req| handle_request(req, state.clone(), authorized));
+                        let handler = service_fn(move |request| {
+                            handle_request(request, state.clone(), authorized)
+                        });
                         if let Err(err) = http1::Builder::new()
                             .timer(TokioTimer::new())
                             .header_read_timeout(HTTP_TIMEOUT)
@@ -416,7 +431,7 @@ pub(crate) fn is_control_upgrade<'a>(
 }
 
 async fn handle_request(
-    mut req: Request<Incoming>,
+    mut request: Request<Incoming>,
     state: ApiState,
     authorized: bool,
 ) -> std::result::Result<Response<Full<Bytes>>, std::convert::Infallible> {
@@ -428,18 +443,19 @@ async fn handle_request(
         admission,
         shutdown,
     } = state;
-    if let Some(control) = control
-        .filter(|control| req.method() == Method::GET && req.uri().path() == control.protocol.path)
-    {
+    if let Some(control) = control.filter(|control| {
+        request.method() == Method::GET && request.uri().path() == control.protocol.path
+    }) {
         if !authorized {
             return Ok(response(
                 StatusCode::FORBIDDEN,
                 "control peer uid mismatch\n",
             ));
         }
-        if req.version() != hyper::Version::HTTP_11
+        if request.version() != hyper::Version::HTTP_11
             || !is_control_upgrade(
-                req.headers()
+                request
+                    .headers()
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.as_bytes())),
                 control.protocol.token,
@@ -451,8 +467,8 @@ async fn handle_request(
                 .insert(UPGRADE, HeaderValue::from_static(control.protocol.token));
             return Ok(reply);
         }
-        if req.headers().contains_key(TRANSFER_ENCODING)
-            || req
+        if request.headers().contains_key(TRANSFER_ENCODING)
+            || request
                 .headers()
                 .get(CONTENT_LENGTH)
                 .is_some_and(|length| length.as_bytes() != b"0")
@@ -471,7 +487,7 @@ async fn handle_request(
                 ))
             }
         };
-        let upgraded = hyper::upgrade::on(&mut req);
+        let upgraded = hyper::upgrade::on(&mut request);
         let protocol = control.protocol;
         tokio::spawn(async move {
             let _permit = permit;
@@ -492,8 +508,8 @@ async fn handle_request(
             .insert(UPGRADE, HeaderValue::from_static(protocol.token));
         return Ok(reply);
     }
-    if req.uri().path() == DAEMON_PATH {
-        if req.method() != Method::GET {
+    if request.uri().path() == DAEMON_PATH {
+        if request.method() != Method::GET {
             let mut reply = json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
             reply
                 .headers_mut()
@@ -502,23 +518,23 @@ async fn handle_request(
         }
         return Ok(get_daemon(backend.as_deref()));
     }
-    let basic = req.uri().path() == BACKEND_AUTH_BASIC_PATH;
-    if basic || req.uri().path() == BACKEND_AUTH_BEARER_PATH {
-        if req.method() != Method::PUT {
+    let basic = request.uri().path() == BACKEND_AUTH_BASIC_PATH;
+    if basic || request.uri().path() == BACKEND_AUTH_BEARER_PATH {
+        if request.method() != Method::PUT {
             let mut reply = json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
             reply
                 .headers_mut()
                 .insert(ALLOW, HeaderValue::from_static("PUT"));
             return Ok(reply);
         }
-        let body = req.into_body();
+        let body = request.into_body();
         return Ok(if basic {
             put_backend_credential::<BackendAuthBasicRequest, _>(body, backend, authorized).await
         } else {
             put_backend_credential::<BackendAuthBearerRequest, _>(body, backend, authorized).await
         });
     }
-    let (body, content_type) = match (req.method(), req.uri().path()) {
+    let (body, content_type) = match (request.method(), request.uri().path()) {
         (&Method::GET, "/healthy") => return Ok(response(StatusCode::OK, Vec::new())),
         (&Method::GET, "/metrics") => {
             let body = tokio::task::spawn_blocking(move || {

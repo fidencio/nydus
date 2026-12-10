@@ -117,7 +117,7 @@ uuid = { version = "1", features = ["serde", "v4"], optional = true }
 xattr = { workspace = true }
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = { workspace = true }
 nydus-test-utils = { path = "../nydus-test-utils", features = ["fault-backend"] }
 serde_yaml = "0.9"
 tempfile = { workspace = true }

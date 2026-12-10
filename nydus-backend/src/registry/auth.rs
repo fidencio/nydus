@@ -4,12 +4,12 @@
 use std::io;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use http_auth::ChallengeParser;
+use parking_lot::RwLock;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
 use url::Url;
@@ -328,7 +328,7 @@ impl Authorizer {
         // The same credentials replace nothing, so a push that repeats them
         // costs the daemon no token.
         {
-            let mut current = self.basic.write().unwrap();
+            let mut current = self.basic.write();
             if current
                 .as_ref()
                 .is_some_and(|current| current.value() == basic.value())
@@ -339,7 +339,7 @@ impl Authorizer {
             *current = Some(basic);
         }
 
-        let mut kept = self.authorization.write().unwrap();
+        let mut kept = self.authorization.write();
         self.generation.fetch_add(1, Ordering::SeqCst);
         if kept.as_ref().is_some_and(Authorization::is_answer) {
             *kept = None;
@@ -354,7 +354,7 @@ impl Authorizer {
     /// An empty `token`, or one a header cannot carry, is `InvalidInput`.
     pub(crate) fn set_bearer(&self, token: &str) -> io::Result<()> {
         let bearer = Authorization::provided_bearer(token)?;
-        let mut kept = self.authorization.write().unwrap();
+        let mut kept = self.authorization.write();
         self.generation.fetch_add(1, Ordering::SeqCst);
         *kept = Some(bearer);
         Ok(())
@@ -366,7 +366,6 @@ impl Authorizer {
         if let Some(value) = self
             .authorization
             .read()
-            .unwrap()
             .as_ref()
             .filter(|authorization| authorization.is_valid())
             .map(|authorization| authorization.value().clone())
@@ -378,7 +377,7 @@ impl Authorizer {
     /// Forgets the kept answer when it is still `stale`, the one a request was
     /// refused with.
     pub(crate) fn invalidate(&self, stale: &HeaderValue) {
-        let mut authorization = self.authorization.write().unwrap();
+        let mut authorization = self.authorization.write();
         if authorization
             .as_ref()
             .is_some_and(|current| current.value() == stale)
@@ -403,7 +402,7 @@ impl Authorizer {
             // Check and load under the lock the setters bump and replace
             // under, so a replacement lands wholly before or after.
             let generation = {
-                let kept = self.authorization.read().unwrap();
+                let kept = self.authorization.read();
                 if let Some(valid) = kept.as_ref().filter(|kept| kept.is_valid()) {
                     return Ok(valid.value().clone());
                 }
@@ -412,7 +411,7 @@ impl Authorizer {
             };
 
             let result = match &challenge {
-                Challenge::Basic => self.basic.read().unwrap().clone().ok_or_else(|| {
+                Challenge::Basic => self.basic.read().clone().ok_or_else(|| {
                     io::Error::other("registry requires basic-auth credentials".to_string())
                 }),
                 Challenge::Bearer {
@@ -433,7 +432,7 @@ impl Authorizer {
                 }
             };
 
-            let mut kept = self.authorization.write().unwrap();
+            let mut kept = self.authorization.write();
             if self.generation.load(Ordering::SeqCst) == generation {
                 let value = authorization.value().clone();
                 *kept = Some(authorization);
@@ -460,7 +459,7 @@ impl Authorizer {
         );
 
         let mut headers = HeaderMap::new();
-        if let Some(basic) = self.basic.read().unwrap().as_ref() {
+        if let Some(basic) = self.basic.read().as_ref() {
             headers.insert(AUTHORIZATION, basic.value().clone());
         }
 
@@ -666,7 +665,7 @@ mod tests {
             authorizer.authorize(&mut headers);
             assert_eq!(headers.get(AUTHORIZATION), None);
 
-            *authorizer.authorization.write().unwrap() = Some(authorization);
+            *authorizer.authorization.write() = Some(authorization);
             authorizer.authorize(&mut headers);
             assert_eq!(
                 headers.get(AUTHORIZATION),
@@ -825,7 +824,7 @@ mod tests {
 
         for ((username, password), initial, err, header, basic) in test_cases {
             let authorizer = Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None).unwrap();
-            *authorizer.authorization.write().unwrap() = Some(initial());
+            *authorizer.authorization.write() = Some(initial());
 
             assert_eq!(
                 authorizer
@@ -843,7 +842,7 @@ mod tests {
                 "{username}"
             );
             assert_eq!(
-                authorizer.basic.read().unwrap().as_ref().unwrap().value(),
+                authorizer.basic.read().as_ref().unwrap().value(),
                 basic,
                 "{username}"
             );
@@ -862,7 +861,7 @@ mod tests {
 
         for (token, err, header) in test_cases {
             let authorizer = Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None).unwrap();
-            *authorizer.authorization.write().unwrap() =
+            *authorizer.authorization.write() =
                 Some(Authorization::issued_bearer("xyz", Some(Duration::from_secs(3600))).unwrap());
 
             assert_eq!(
@@ -874,7 +873,7 @@ mod tests {
             authorizer.authorize(&mut headers);
             assert_eq!(headers[AUTHORIZATION], header, "{token:?}");
             assert_eq!(
-                authorizer.basic.read().unwrap().as_ref().unwrap().value(),
+                authorizer.basic.read().as_ref().unwrap().value(),
                 "Basic YWxpY2U6c2VjcmV0",
                 "{token:?}"
             );
@@ -1121,7 +1120,7 @@ mod tests {
     #[test]
     fn invalidate_forgets_only_the_answer_a_request_was_refused_with() {
         let authorizer = Authorizer::new(None, None).unwrap();
-        *authorizer.authorization.write().unwrap() =
+        *authorizer.authorization.write() =
             Some(Authorization::issued_bearer("fresh", Some(Duration::from_secs(3600))).unwrap());
 
         authorizer.invalidate(&HeaderValue::from_static("Bearer stale"));

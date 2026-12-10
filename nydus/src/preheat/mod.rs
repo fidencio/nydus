@@ -135,11 +135,11 @@ impl Preheat {
         let (tx, rx) = mpsc::channel();
         let interrupt = blob_prefetcher.interrupt();
         let observer_tx = tx.clone();
-        let blob_prefetcher = blob_prefetcher.with_observer(move |blob_index, result| {
+        let blob_prefetcher = blob_prefetcher.observer(move |blob_index, result| {
             let event = match result {
                 Ok(()) => Event::BlobFinished(blob_index),
                 Err(err) => {
-                    interrupt.store(true, Ordering::Relaxed);
+                    interrupt.store(true, Ordering::Release);
                     Event::BlobFailed(blob_index, nydus_error::report(err).to_string())
                 }
             };
@@ -159,7 +159,7 @@ impl Preheat {
                 .name("nydus_preheat".to_string())
                 .spawn_scoped(scope, move || {
                     for &blob_index in blob_indexes {
-                        if interrupt.load(Ordering::Relaxed) {
+                        if interrupt.load(Ordering::Acquire) {
                             return;
                         }
 
@@ -212,7 +212,7 @@ impl Preheat {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
                 if let Err(err) = progress.write(&state_file_path) {
-                    interrupt.store(true, Ordering::Relaxed);
+                    interrupt.store(true, Ordering::Release);
                     return Err(err);
                 }
             }

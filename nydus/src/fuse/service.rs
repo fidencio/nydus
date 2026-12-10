@@ -205,7 +205,7 @@ impl FuseService {
         let _owner = owner;
         let lifecycle = handle.lifecycle();
         let fuse_fd = handle.fuse_fd_owner();
-        while !shutdown.load(Ordering::Relaxed)
+        while !shutdown.load(Ordering::Acquire)
             && !lifecycle.is_released()
             && !connection_dead(fuse_fd.as_fd())
             && !bg.is_finished()
