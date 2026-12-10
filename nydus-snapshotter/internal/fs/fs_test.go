@@ -1009,6 +1009,27 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			},
 		},
 		{
+			name:       "leave a used daemon that exited without a record",
+			used:       []ListUsedImagesFunc{mockUsed},
+			runtimeDir: true,
+			prepare: func(t *testing.T, f *fileSystem, d *daemon) {
+				assert.NoError(t, f.store.DeleteDaemon(mockChainID))
+			},
+			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
+				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateFailed}, nil).Times(2)
+				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateFailed, nil).Times(2)
+			},
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				exits := testutil.ToFloat64(metrics.DaemonUnexpectedExitCount)
+				assert.NoError(f.ReconcileDaemons(t.Context(), mockUsed))
+				assert.Equal(exits, testutil.ToFloat64(metrics.DaemonUnexpectedExitCount))
+				_, err = f.store.GetDaemon(mockChainID)
+				assert.ErrorIs(err, errdefs.ErrNotFound)
+			},
+		},
+		{
 			name: "forget an unused daemon gone with a reboot",
 			used: []ListUsedImagesFunc{mockUnused},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {

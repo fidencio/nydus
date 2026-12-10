@@ -629,8 +629,14 @@ func (f *fileSystem) recordDaemonExit(ctx context.Context, cfg *config.Config, i
 	}
 
 	// Mark the failure once in persisted metadata so restarts do not double
-	// count or re-report it; the next start writes fresh metadata.
+	// count or re-report it; the next start writes fresh metadata. A daemon
+	// without metadata is skipped: with nowhere to mark the failure, every
+	// pass would report it again.
 	metadata, err := f.store.GetDaemon(daemon.metadata.ChainID)
+	if errdefs.IsNotFound(err) {
+		return nil
+	}
+
 	if err != nil {
 		return err
 	}
