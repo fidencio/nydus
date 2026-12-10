@@ -274,6 +274,28 @@ func TestSnapshotter_Prepare(t *testing.T) {
 			},
 		},
 		{
+			name: "honour uid mapping on a client key named like an unpack key only",
+			expect: func(t *testing.T, sn Snapshotter) {
+				assert := assert.New(t)
+				ctx := t.Context()
+				idMap := map[string]string{
+					snapshots.LabelSnapshotUIDMapping: fmt.Sprintf("0:%d:1", os.Getuid()),
+					snapshots.LabelSnapshotGIDMapping: fmt.Sprintf("0:%d:1", os.Getgid()),
+				}
+				_, err := sn.Prepare(ctx, "default/1/extract-1", "", snapshots.WithLabels(idMap))
+				assert.NoError(err)
+				info, err := sn.Stat(ctx, "default/1/extract-1")
+				assert.NoError(err)
+				assert.Equal(idMap[snapshots.LabelSnapshotUIDMapping], info.Labels[snapshots.LabelSnapshotUIDMapping])
+
+				_, err = sn.Prepare(ctx, "default/2/extract-2 "+mockBlobChainID, "", snapshots.WithLabels(idMap), snapshots.WithLabels(map[string]string{labelSnapshotRef: mockBlobChainID}))
+				assert.NoError(err)
+				info, err = sn.Stat(ctx, "default/2/extract-2 "+mockBlobChainID)
+				assert.NoError(err)
+				assert.NotContains(info.Labels, snapshots.LabelSnapshotUIDMapping)
+			},
+		},
+		{
 			name: "option that fails",
 			expect: func(t *testing.T, sn Snapshotter) {
 				assert := assert.New(t)

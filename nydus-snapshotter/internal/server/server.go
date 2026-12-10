@@ -254,9 +254,9 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	return s, nil
 }
 
-// Serve starts the snapshotter server and blocks until ctx is done or a fatal
-// serve error occurs, then gracefully shuts down. Daemons and their mounts
-// keep running.
+// Serve starts the snapshotter server and blocks until ctx is done, a fatal
+// serve error occurs or the file system cannot run, then gracefully shuts
+// down. Daemons and their mounts keep running.
 //
 //	[1] bind gRPC unix socket
 //	    listen    <grpc.addr> (default /run/nydus-snapshotter/nydus-snapshotter.sock)
@@ -283,10 +283,18 @@ func (s *Server) Serve(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var wg sync.WaitGroup
+	var (
+		wg     sync.WaitGroup
+		runErr error
+	)
 	wg.Go(func() { s.snapshotter.Run(ctx) })
 	wg.Go(func() { s.gc.Run(ctx) })
-	wg.Go(func() { s.fileSystem.Run(ctx) })
+	wg.Go(func() {
+		// A file system that cannot run stops the server.
+		if runErr = s.fileSystem.Run(ctx); runErr != nil {
+			cancel()
+		}
+	})
 	wg.Go(func() { s.cfg.Watch(ctx, s.fileSystem.ReloadConfig) })
 
 	// Serve the health status, which is SERVING once the registry
@@ -363,7 +371,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 
 	wg.Wait()
-	return err
+	return errors.Join(err, runErr)
 }
 
 // Close closes the server's owned resources. It is idempotent and called

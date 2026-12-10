@@ -197,7 +197,7 @@ func TestSnapshotter_Mounts(t *testing.T) {
 			if tc.labels != nil {
 				_, err := sn.Prepare(t.Context(), mockBlobExtractKey, "", snapshots.WithLabels(mockBlobLabels))
 				assert.ErrorIs(t, err, errdefs.ErrAlreadyExists)
-				_, err = sn.Prepare(t.Context(), mockBootstrapExtractKey, mockBlobChainID, snapshots.WithLabels(tc.labels))
+				_, err = sn.Prepare(t.Context(), mockBootstrapExtractKey, mockBlobChainID, snapshots.WithLabels(mockBootstrapLabels))
 				assert.NoError(t, err)
 				mounts, err := sn.Mounts(t.Context(), mockBootstrapExtractKey)
 				assert.NoError(t, err)

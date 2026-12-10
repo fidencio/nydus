@@ -320,12 +320,12 @@ func (s *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 	}
 
 	// Commit an Unpacking Nydus Data Layer immediately when containerd's
-	// unpacker prepares it: labelSnapshotRef names the target chainID to
-	// commit, isUnpackKey confirms an "extract-" unpack workspace (blocking
-	// forged labels on container keys), and isNydusBlob marks a Nydus Data
-	// Layer rather than a Nydus Bootstrap Layer or an OCI Layer.
-	if target, ok := info.Labels[labelSnapshotRef]; ok && isUnpackKey(key) && labels(info.Labels).isNydusBlob() {
-		return nil, s.prepareRemoteSnapshot(ctx, key, parent, target, opts)
+	// unpacker prepares it: isUnpackKey confirms an unpack workspace whose
+	// labelSnapshotRef names the target chainID to commit (blocking forged
+	// labels on container keys), and isNydusBlob marks a Nydus Data Layer
+	// rather than a Nydus Bootstrap Layer or an OCI Layer.
+	if isUnpackKey(key, info.Labels) && labels(info.Labels).isNydusBlob() {
+		return nil, s.prepareRemoteSnapshot(ctx, key, parent, info.Labels[labelSnapshotRef], opts)
 	}
 
 	snap, createdInfo, err := s.createSnapshot(ctx, snapshots.KindActive, key, parent, opts)
@@ -403,9 +403,12 @@ func (s *snapshotter) Mounts(ctx context.Context, key string) ([]mount.Mount, er
 // Commit commits an active snapshot (e.g. Unpacking Nydus Bootstrap Layer or
 // Unpacking OCI Layer) under name.
 func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snapshots.Opt) error {
-	var id string
+	var (
+		id   string
+		info snapshots.Info
+	)
 	if err := s.metaStore.WithTransaction(ctx, false, func(ctx context.Context) (err error) {
-		id, _, _, err = storage.GetInfo(ctx, key)
+		id, info, _, err = storage.GetInfo(ctx, key)
 		return err
 	}); err != nil {
 		return err
@@ -416,7 +419,7 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 		return err
 	}
 
-	if !isUnpackKey(key) {
+	if !isUnpackKey(key, info.Labels) {
 		opts = append(opts, func(info *snapshots.Info) error {
 			labels(info.Labels).dropRemote()
 			return nil
@@ -655,17 +658,15 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
 	// Uid/gid mappings are honoured on every key but an unpack key, whose
 	// labels containerd 1.6 copies from image annotations; remoteLabels on
 	// unpack keys only.
-	if isUnpackKey(key) {
-		opts = append(opts, func(info *snapshots.Info) error {
+	opts = append(opts, func(info *snapshots.Info) error {
+		if isUnpackKey(key, info.Labels) {
 			labels(info.Labels).dropIDMap()
-			return nil
-		})
-	} else {
-		opts = append(opts, func(info *snapshots.Info) error {
+		} else {
 			labels(info.Labels).dropRemote()
-			return nil
-		})
-	}
+		}
+
+		return nil
+	})
 
 	var (
 		snap        storage.Snapshot

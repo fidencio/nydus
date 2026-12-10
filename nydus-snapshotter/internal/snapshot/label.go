@@ -47,9 +47,16 @@ const (
 var remoteLabels = []string{labelNydusBlob, labelNydusBootstrap, labelNydusFSVersion, labelNydusPrefetch}
 
 // isUnpackKey reports whether containerd's unpacker created a backend snapshot
-// key, see remoteLabels. containerd's metadata store prefixes keys with
+// key, see remoteLabels: the unpacker prefixes the key with "extract-" and sets
+// labelSnapshotRef. Neither alone proves it, as a client may name its own key
+// alike and a pod annotation may set the label; CRI names keys by ID, so a pod
+// sets no "extract-" key. containerd's metadata store prefixes keys with
 // <namespace>/<id>/.
-func isUnpackKey(key string) bool {
+func isUnpackKey(key string, snapLabels map[string]string) bool {
+	if _, ok := snapLabels[labelSnapshotRef]; !ok {
+		return false
+	}
+
 	if parts := strings.SplitN(key, "/", 3); len(parts) == 3 {
 		key = parts[2]
 	}

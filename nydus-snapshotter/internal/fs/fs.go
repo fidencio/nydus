@@ -105,8 +105,9 @@ type FileSystem interface {
 
 	// Run keeps the registry credentials of the daemons current until ctx is
 	// done: with kube_secret it watches the keychain and syncs changed
-	// credentials to the daemons reading with them.
-	Run(ctx context.Context)
+	// credentials to the daemons reading with them. It returns an error when
+	// the keychain cannot watch.
+	Run(ctx context.Context) error
 
 	// Close rejects new preheats, cancels active preheats and waits for them
 	// to exit.
@@ -530,25 +531,29 @@ func (f *fileSystem) ListRunningBlobs(ctx context.Context) (map[string]struct{},
 
 // Run keeps the registry credentials of the daemons current until ctx is done:
 // with kube_secret it watches the keychain and syncs changed credentials to
-// the daemons reading with them.
+// the daemons reading with them. It returns an error when the keychain cannot
+// watch.
 //
 //	[1] without kube_secret ─▶ return immediately
 //
 //	[2] with kube_secret
 //	    keychain.Run(ctx, syncer.enqueue) ─▶ watch Secret changes
 //	    syncer.run(ctx)                   ─▶ sync updated credentials via workqueue
-func (f *fileSystem) Run(ctx context.Context) {
+func (f *fileSystem) Run(ctx context.Context) error {
 	cfg := f.cfg.Load()
 	if !cfg.Keychain.KubeSecret.Enable {
-		return
+		return nil
 	}
 
 	syncer := newCredentialSyncer(f.keychain, f.store, registry.NewHosts(cfg.Registry.ConfigPath), f.newDaemonClient)
-	var wg sync.WaitGroup
-	defer wg.Wait()
+	eg, ctx := errgroup.WithContext(ctx)
+	eg.Go(func() error { return f.keychain.Run(ctx, syncer.enqueue) })
+	eg.Go(func() error {
+		syncer.run(ctx)
+		return nil
+	})
 
-	wg.Go(func() { f.keychain.Run(ctx, syncer.enqueue) })
-	syncer.run(ctx)
+	return eg.Wait()
 }
 
 // Close rejects new preheats, cancels active preheats and waits for them to

@@ -286,7 +286,7 @@ func (s *snapshotter) mountNydusImage(ctx context.Context, bootstrap layer) (str
 // resolveMountSpec determines how snap should be mounted and loads its parent
 // chain when needed.
 func (s *snapshotter) resolveMountSpec(ctx context.Context, snap storage.Snapshot, info snapshots.Info) (mountSpec, error) {
-	isUnpack := snap.Kind == snapshots.KindActive && isUnpackKey(info.Name)
+	isUnpack := snap.Kind == snapshots.KindActive && isUnpackKey(info.Name, info.Labels)
 	if isUnpack {
 		snapLabels := labels(info.Labels)
 		switch {

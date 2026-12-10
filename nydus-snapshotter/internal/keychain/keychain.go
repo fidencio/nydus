@@ -12,6 +12,7 @@ package keychain
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,8 +36,9 @@ type Keychain interface {
 	// onCredentialChange when a credential may have changed: once the
 	// secrets are synced, then on every secret change. The caller runs it
 	// only with kube_secret enabled. A changed docker config is read by the
-	// next Resolve and reported by no call.
-	Run(ctx context.Context, onCredentialChange func())
+	// next Resolve and reported by no call. It returns an error when the
+	// secrets cannot be watched.
+	Run(ctx context.Context, onCredentialChange func()) error
 
 	// Resolve returns the base64 username:password credential for ref, "" for
 	// anonymous access.
@@ -78,18 +80,17 @@ func New(cfg *config.Config) Keychain {
 // onCredentialChange when a credential may have changed: once the secrets are
 // synced, then on every secret change. The caller runs it only with
 // kube_secret enabled. A changed docker config is read by the next Resolve and
-// reported by no call.
-func (k *keychain) Run(ctx context.Context, onCredentialChange func()) {
+// reported by no call. It returns an error when the secrets cannot be watched.
+func (k *keychain) Run(ctx context.Context, onCredentialChange func()) error {
 	// connect fails only once ctx is done.
 	client, err := k.kubeClient(ctx)
 	if err != nil {
-		return
+		return nil
 	}
 
 	provider, err := newKubeSecretProvider(client, k.cfg.LabelSelector, onCredentialChange)
 	if err != nil {
-		log.G(ctx).WithError(err).Error("watch registry secrets")
-		return
+		return fmt.Errorf("watch registry secrets: %w", err)
 	}
 
 	k.kubeSecretProvider.Store(provider)
@@ -102,6 +103,8 @@ func (k *keychain) Run(ctx context.Context, onCredentialChange func()) {
 	if cache.WaitForCacheSync(ctx.Done(), provider.synced) {
 		onCredentialChange()
 	}
+
+	return nil
 }
 
 // Resolve returns the base64 username:password credential for ref, "" for

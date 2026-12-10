@@ -20,35 +20,48 @@ func TestIsUnpackKey(t *testing.T) {
 	tests := []struct {
 		name   string
 		key    string
+		labels map[string]string
 		expect func(t *testing.T, unpack bool)
 	}{
 		{
-			name: "unpack key of the metadata store",
+			name:   "unpack key of the metadata store",
+			key:    "default/12/extract-123-sha256:ab",
+			labels: map[string]string{labelSnapshotRef: "sha256:ab"},
+			expect: func(t *testing.T, unpack bool) {
+				assert := assert.New(t)
+				assert.True(unpack)
+			},
+		},
+		{
+			name:   "bare unpack key",
+			key:    "extract-123-sha256:ab",
+			labels: map[string]string{labelSnapshotRef: "sha256:ab"},
+			expect: func(t *testing.T, unpack bool) {
+				assert := assert.New(t)
+				assert.True(unpack)
+			},
+		},
+		{
+			name: "client key named like an unpack key",
 			key:  "default/12/extract-123-sha256:ab",
-			expect: func(t *testing.T, unpack bool) {
-				assert := assert.New(t)
-				assert.True(unpack)
-			},
-		},
-		{
-			name: "bare unpack key",
-			key:  "extract-123-sha256:ab",
-			expect: func(t *testing.T, unpack bool) {
-				assert := assert.New(t)
-				assert.True(unpack)
-			},
-		},
-		{
-			name: "container key",
-			key:  "default/13/container",
 			expect: func(t *testing.T, unpack bool) {
 				assert := assert.New(t)
 				assert.False(unpack)
 			},
 		},
 		{
-			name: "container key named like an unpack key below the prefix",
-			key:  "default/14/app/extract-123",
+			name:   "container key with a snapshot ref",
+			key:    "default/13/container",
+			labels: map[string]string{labelSnapshotRef: "sha256:ab"},
+			expect: func(t *testing.T, unpack bool) {
+				assert := assert.New(t)
+				assert.False(unpack)
+			},
+		},
+		{
+			name:   "container key named like an unpack key below the prefix",
+			key:    "default/14/app/extract-123",
+			labels: map[string]string{labelSnapshotRef: "sha256:ab"},
 			expect: func(t *testing.T, unpack bool) {
 				assert := assert.New(t)
 				assert.False(unpack)
@@ -58,7 +71,7 @@ func TestIsUnpackKey(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.expect(t, isUnpackKey(tc.key))
+			tc.expect(t, isUnpackKey(tc.key, tc.labels))
 		})
 	}
 }
