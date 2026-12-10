@@ -757,8 +757,9 @@ func TestPreheater_cleanupStale(t *testing.T) {
 			name: "stop running units and remove stale directories",
 			mock: func(m *systemdmocks.MockSystemdMockRecorder) {
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(map[string]systemd.ActiveState{
-					mockPreheatUnit:      systemd.ActiveStateActive,
-					mockOtherPreheatUnit: systemd.ActiveStateInactive,
+					mockPreheatUnit:                 systemd.ActiveStateActive,
+					mockOtherPreheatUnit:            systemd.ActiveStateInactive,
+					"nydusd-preheat-helper.service": systemd.ActiveStateActive,
 				}, nil).Times(1)
 				m.StopUnit(gomock.Any(), mockPreheatUnit).Return(nil).Times(1)
 			},

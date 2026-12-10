@@ -8,11 +8,13 @@ package fs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 
@@ -42,6 +44,7 @@ func TestFileSystem_ReloadConfig(t *testing.T) {
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
 				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, systemd.Resources{MemoryMax: &memoryMax, MemoryHigh: 3 << 30, CPUs: 2}).Return(nil).Times(1)
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
 				m.SetResources(gomock.Any(), mockUnit, systemd.Resources{MemoryHigh: 1 << 30}).Return(nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, err error) {
@@ -57,7 +60,56 @@ func TestFileSystem_ReloadConfig(t *testing.T) {
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
 				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(nil).Times(1)
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
 				m.SetResources(gomock.Any(), mockUnit, gomock.Any()).Return(errors.New("foo")).Times(1)
+			},
+			expect: func(t *testing.T, f *fileSystem, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "foo")
+				assert.True(f.cgroupLimitsDeferred.Load())
+			},
+		},
+		{
+			name:  "apply limits to preheat units",
+			usage: 1 << 30,
+			mock: func(m *systemdmocks.MockSystemdMockRecorder, usage uint64) {
+				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
+				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive, mockPreheatUnit: systemd.ActiveStateActive}, nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(map[string]systemd.ActiveState{mockPreheatUnit: systemd.ActiveStateActive}, nil).Times(1)
+				m.SetResources(gomock.Any(), mockUnit, systemd.Resources{MemoryHigh: 1 << 30}).Return(nil).Times(1)
+				m.SetResources(gomock.Any(), mockPreheatUnit, systemd.Resources{MemoryHigh: 1 << 30}).Return(nil).Times(1)
+			},
+			expect: func(t *testing.T, f *fileSystem, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.False(f.cgroupLimitsDeferred.Load())
+			},
+		},
+		{
+			name:  "skip a unit unloaded after the listing",
+			usage: 1 << 30,
+			mock: func(m *systemdmocks.MockSystemdMockRecorder, usage uint64) {
+				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
+				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(map[string]systemd.ActiveState{mockPreheatUnit: systemd.ActiveStateActive}, nil).Times(1)
+				m.SetResources(gomock.Any(), mockPreheatUnit, gomock.Any()).Return(fmt.Errorf("foo: %w", errdefs.ErrNotFound)).Times(1)
+			},
+			expect: func(t *testing.T, f *fileSystem, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.False(f.cgroupLimitsDeferred.Load())
+			},
+		},
+		{
+			name:  "defer limits while the preheats cannot be listed",
+			usage: 1 << 30,
+			mock: func(m *systemdmocks.MockSystemdMockRecorder, usage uint64) {
+				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
+				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(nil, errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, err error) {
 				assert := assert.New(t)
@@ -104,12 +156,13 @@ func TestFileSystem_ReloadConfig(t *testing.T) {
 			},
 		},
 		{
-			name:  "leave a unit that is no daemon alone",
+			name:  "leave a unit that is no daemon or preheat alone",
 			usage: 1 << 30,
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, usage uint64) {
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
 				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(nil).Times(1)
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive, "nydusd-helper.service": systemd.ActiveStateActive}, nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(map[string]systemd.ActiveState{"nydusd-preheat-helper.service": systemd.ActiveStateActive}, nil).Times(1)
 				m.SetResources(gomock.Any(), mockUnit, gomock.Any()).Return(nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, err error) {
@@ -125,6 +178,7 @@ func TestFileSystem_ReloadConfig(t *testing.T) {
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
 				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, systemd.Resources{MemoryHigh: 3 << 30, CPUs: 2}).Return(nil).Times(1)
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, err error) {
 				assert := assert.New(t)

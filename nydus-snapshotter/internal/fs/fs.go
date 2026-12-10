@@ -667,3 +667,21 @@ func (f *fileSystem) listDaemonUnitStates(ctx context.Context, cfg *config.Confi
 
 	return states, nil
 }
+
+// listPreheatUnitStates returns the active state of each preheat unit in the
+// slice by daemon ID. A unit of the slice that names no preheat is left out.
+func (f *fileSystem) listPreheatUnitStates(ctx context.Context, cfg *config.Config) (map[daemonID]systemd.ActiveState, error) {
+	units, err := f.systemd.ListUnits(ctx, cfg.Cgroup.Slice, preheatUnitPattern)
+	if err != nil {
+		return nil, err
+	}
+
+	states := make(map[daemonID]systemd.ActiveState, len(units))
+	for name, state := range units {
+		if id, ok := daemonIDFromPreheatUnit(name); ok {
+			states[id] = state
+		}
+	}
+
+	return states, nil
+}

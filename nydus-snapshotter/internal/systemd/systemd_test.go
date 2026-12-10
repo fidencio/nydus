@@ -723,7 +723,9 @@ func TestSystemd_SetResources(t *testing.T) {
 			name: "unknown unit",
 			expect: func(t *testing.T, s Systemd, unit *Unit) {
 				assert := assert.New(t)
-				assert.ErrorContains(s.SetResources(t.Context(), mockUnknownUnit, Resources{MemoryHigh: 1 << 30}), "set unit "+mockUnknownUnit+" resources")
+				err := s.SetResources(t.Context(), mockUnknownUnit, Resources{MemoryHigh: 1 << 30})
+				assert.ErrorContains(err, "set unit "+mockUnknownUnit+" resources")
+				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
 	}

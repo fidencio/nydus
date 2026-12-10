@@ -12,6 +12,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
@@ -88,22 +89,40 @@ func (f *fileSystem) limitSlice(ctx context.Context, cfg *config.Config) (bool, 
 	return false, f.systemd.StartSlice(ctx, slice, resources)
 }
 
-// limitDaemons applies the per-daemon limits of cfg to every daemon unit.
-// Memory uses memory.high only: a memory.max hit is an OOM kill, and FUSE
-// cannot recover.
+// limitDaemons applies the per-daemon limits of cfg to every daemon and
+// preheat unit, which both start with them. Memory uses memory.high only: a
+// memory.max hit is an OOM kill, and FUSE cannot recover.
 func (f *fileSystem) limitDaemons(ctx context.Context, cfg *config.Config) error {
 	daemonStates, err := f.listDaemonUnitStates(ctx, cfg)
 	if err != nil {
 		return err
 	}
 
+	preheatStates, err := f.listPreheatUnitStates(ctx, cfg)
+	if err != nil {
+		return err
+	}
+
+	units := make([]string, 0, len(daemonStates)+len(preheatStates))
+	for id := range daemonStates {
+		units = append(units, id.Unit())
+	}
+
+	for id := range preheatStates {
+		units = append(units, id.PreheatUnit())
+	}
+
 	resources := systemd.Resources{
 		MemoryHigh: uint64(cfg.Cgroup.Daemon.MemoryHigh),
 		CPUs:       cfg.Cgroup.Daemon.CPUs,
 	}
-	errs := make([]error, 0, len(daemonStates))
-	for id := range daemonStates {
-		errs = append(errs, f.systemd.SetResources(ctx, id.Unit(), resources))
+	errs := make([]error, 0, len(units))
+	for _, unit := range units {
+		// A unit that stopped after the listing and was unloaded needs no
+		// limits.
+		if err := f.systemd.SetResources(ctx, unit, resources); err != nil && !errdefs.IsNotFound(err) {
+			errs = append(errs, err)
+		}
 	}
 
 	return errors.Join(errs...)

@@ -67,6 +67,21 @@ func daemonIDFromUnit(unit string) (daemonID, bool) {
 	return daemonIDFromHex(hex)
 }
 
+// daemonIDFromPreheatUnit returns the daemon ID of a preheat unit name.
+func daemonIDFromPreheatUnit(unit string) (daemonID, bool) {
+	hex, ok := strings.CutPrefix(unit, preheatUnitPrefix)
+	if !ok {
+		return "", false
+	}
+
+	hex, ok = strings.CutSuffix(hex, unitSuffix)
+	if !ok {
+		return "", false
+	}
+
+	return daemonIDFromHex(hex)
+}
+
 // daemonIDFromHex returns the daemon ID a sha256 hex digest is.
 func daemonIDFromHex(hex string) (daemonID, bool) {
 	if digest.NewDigestFromEncoded(digest.SHA256, hex).Validate() != nil {

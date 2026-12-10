@@ -80,6 +80,59 @@ func TestDaemonIDFromUnit(t *testing.T) {
 	}
 }
 
+func TestDaemonIDFromPreheatUnit(t *testing.T) {
+	tests := []struct {
+		name   string
+		unit   string
+		expect func(t *testing.T, id daemonID, ok bool)
+	}{
+		{
+			name: "preheat unit",
+			unit: mockPreheatUnit,
+			expect: func(t *testing.T, id daemonID, ok bool) {
+				assert := assert.New(t)
+				assert.True(ok)
+				assert.Equal(mockChainID, id.ChainID())
+				assert.Equal(mockPreheatUnit, id.PreheatUnit())
+			},
+		},
+		{
+			name: "other unit",
+			unit: "nydusd-preheat-abc.service",
+			expect: func(t *testing.T, id daemonID, ok bool) {
+				assert := assert.New(t)
+				assert.False(ok)
+				assert.Empty(id)
+			},
+		},
+		{
+			name: "daemon unit",
+			unit: mockUnit,
+			expect: func(t *testing.T, id daemonID, ok bool) {
+				assert := assert.New(t)
+				assert.False(ok)
+				assert.Empty(id)
+			},
+		},
+		{
+			name: "unit of another type",
+			unit: strings.TrimSuffix(mockPreheatUnit, ".service") + ".scope",
+			expect: func(t *testing.T, id daemonID, ok bool) {
+				assert := assert.New(t)
+				assert.False(ok)
+				assert.Empty(id)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			id, ok := daemonIDFromPreheatUnit(tc.unit)
+			tc.expect(t, id, ok)
+		})
+	}
+}
+
 func TestDaemonIDFromChainID(t *testing.T) {
 	tests := []struct {
 		name    string

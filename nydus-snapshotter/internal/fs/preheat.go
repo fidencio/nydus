@@ -302,7 +302,7 @@ func (p *preheater) listRunningBlobs() []string {
 //	    readdir  <runtime_dir>/preheat/
 //
 //	[2] stop leftover preheat units
-//	    ListUnits (nydusd-preheat-*.service) ─▶ StopUnit
+//	    listPreheatUnitStates (nydusd-preheat-*.service) ─▶ StopUnit
 //
 //	[3] remove runtime dirs (including credentials on tmpfs)
 //	    rm -rf   <runtime_dir>/preheat/<chainID>/
@@ -319,18 +319,18 @@ func (p *preheater) cleanupStale(ctx context.Context) {
 		return
 	}
 
-	units, err := p.fs.systemd.ListUnits(ctx, cfg.Cgroup.Slice, preheatUnitPattern)
+	states, err := p.fs.listPreheatUnitStates(ctx, cfg)
 	if err != nil {
 		log.G(ctx).WithError(err).Warn("list stale preheat units")
 	}
 
-	for name, state := range units {
+	for id, state := range states {
 		if state.Stopped() {
 			continue
 		}
 
-		if err := p.fs.systemd.StopUnit(ctx, name); err != nil {
-			log.G(ctx).WithError(err).WithField("unit", name).Warn("stop stale preheat unit")
+		if err := p.fs.systemd.StopUnit(ctx, id.PreheatUnit()); err != nil {
+			log.G(ctx).WithError(err).WithField("unit", id.PreheatUnit()).Warn("stop stale preheat unit")
 		}
 	}
 

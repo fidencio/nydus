@@ -108,7 +108,8 @@ type Systemd interface {
 	// them to a slice of that name that already exists.
 	StartSlice(ctx context.Context, name string, resources Resources) error
 
-	// SetResources applies cgroup limits to a loaded unit at runtime.
+	// SetResources applies cgroup limits to a loaded unit at runtime. A unit
+	// that is not loaded returns errdefs.ErrNotFound.
 	SetResources(ctx context.Context, name string, resources Resources) error
 
 	// MemoryCurrent returns the memory.current of a slice, math.MaxUint64
@@ -361,11 +362,17 @@ func (s *systemd) StartSlice(ctx context.Context, name string, resources Resourc
 	return nil
 }
 
-// SetResources applies cgroup limits to a loaded unit at runtime.
+// SetResources applies cgroup limits to a loaded unit at runtime. A unit
+// that is not loaded returns errdefs.ErrNotFound.
 func (s *systemd) SetResources(ctx context.Context, name string, resources Resources) error {
-	if err := s.retryOnDisconnect(ctx, func(conn *systemddbus.Conn) error {
+	err := s.retryOnDisconnect(ctx, func(conn *systemddbus.Conn) error {
 		return conn.SetUnitPropertiesContext(ctx, name, true, resources.properties()...)
-	}); err != nil {
+	})
+	if dbusNoSuchUnit.is(err) {
+		return fmt.Errorf("set unit %s resources: unit is not loaded: %w", name, errdefs.ErrNotFound)
+	}
+
+	if err != nil {
 		return fmt.Errorf("set unit %s resources: %w", name, err)
 	}
 

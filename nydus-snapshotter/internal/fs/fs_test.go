@@ -123,6 +123,7 @@ func TestNew(t *testing.T) {
 					m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(uint64(math.MaxUint64), nil).Times(1),
 					m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, systemd.Resources{MemoryMax: &memoryMax, MemoryHigh: 6 << 30, CPUs: 4}).Return(nil).Times(1),
 					m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1),
+					m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1),
 					m.SetResources(gomock.Any(), mockUnit, systemd.Resources{MemoryHigh: 1 << 30, CPUs: 1}).Return(nil).Times(1),
 				)
 			},
@@ -144,6 +145,7 @@ func TestNew(t *testing.T) {
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(uint64(9<<30), nil).Times(1)
 				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, systemd.Resources{MemoryHigh: 6 << 30, CPUs: 4}).Return(nil).Times(1)
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(nil, nil).Times(1)
+				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(nil, nil).Times(1)
 			},
 			expect: func(t *testing.T, cfg *config.Config, f FileSystem, err error) {
 				assert := assert.New(t)
@@ -1097,6 +1099,7 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(nil).Times(1)
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(2)
+				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, preheatUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
 				ms.SetResources(gomock.Any(), mockUnit, gomock.Any()).Return(nil).Times(1)
 				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
 			},
