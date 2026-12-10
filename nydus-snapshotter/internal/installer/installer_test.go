@@ -473,7 +473,7 @@ func TestInstaller_install(t *testing.T) {
 			},
 		},
 		{
-			name:              "restart the service when the config changes",
+			name:              "restart the service when a restart-only config key changes",
 			installedVersions: []string{mockVersion},
 			prepare: func(t *testing.T, cfg *config.Config) {
 				assert.NoError(t, os.WriteFile(config.DefaultPath, []byte("log:\n  level: \"debug\"\n"), 0o644))
@@ -494,6 +494,27 @@ func TestInstaller_install(t *testing.T) {
 				if assert.NoError(err) {
 					assert.Equal(os.FileMode(0o644), info.Mode())
 				}
+			},
+		},
+		{
+			name:              "keep the service running when only hot-reloadable config keys change",
+			installedVersions: []string{mockVersion},
+			prepare: func(t *testing.T, cfg *config.Config) {
+				assert.NoError(t, os.WriteFile(config.DefaultPath, []byte("cgroup:\n  memory_max: \"4GiB\"\n"), 0o644))
+			},
+			mock: func(m *mocks.MockSystemdMockRecorder) {
+				gomock.InOrder(
+					m.EnableUnitFiles(gomock.Any(), []string{nydusSnapshotterServiceUnit}).Return(nil).Times(1),
+					m.StartUnit(gomock.Any(), nydusSnapshotterServiceUnit).Return(nil).Times(1),
+				)
+			},
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				data, err := os.ReadFile(filepath.Join(hostRootMount, config.DefaultPath))
+				assert.NoError(err)
+				assert.Equal("cgroup:\n  memory_max: \"4GiB\"\n", string(data))
+				assert.NoFileExists(filepath.Join(hostRootMount, restartRequiredFile))
 			},
 		},
 		{

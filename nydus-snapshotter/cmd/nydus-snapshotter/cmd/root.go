@@ -22,10 +22,6 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/version"
 )
 
-// cfg is the config of every command: the defaults, which initConfig loads
-// the config file into.
-var cfg *config.Config
-
 // configPath is the path to the config file, which --config sets.
 var configPath string
 
@@ -40,6 +36,11 @@ var rootCmd = &cobra.Command{
 	SilenceUsage:      true,
 	SilenceErrors:     true,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg := config.New()
+		if err := cfg.Load(configPath); err != nil {
+			return err
+		}
+
 		if err := log.SetLevel(cfg.Log.Level); err != nil {
 			return fmt.Errorf("set log level: %w", err)
 		}
@@ -64,12 +65,6 @@ func Execute() {
 
 // init initializes the root command.
 func init() {
-	// Initialize default config.
-	cfg = config.New()
-
-	// Initialize cobra.
-	cobra.OnInitialize(initConfig)
-
 	// Add flags. Every command reads the same config file; install also
 	// installs it.
 	flags := rootCmd.PersistentFlags()
@@ -78,15 +73,6 @@ func init() {
 	// Add sub command.
 	rootCmd.AddCommand(installCmd)
 	rootCmd.AddCommand(uninstallCmd)
-}
-
-// initConfig reads the config file into cfg before a command runs. A file
-// that does not load ends the process here: cobra's initializers return no
-// error.
-func initConfig() {
-	if err := cfg.Load(configPath); err != nil {
-		log.L.WithError(err).Fatal("nydus-snapshotter failed")
-	}
 }
 
 // runNydusSnapshotter serves the snapshotter until ctx is done, reloading the

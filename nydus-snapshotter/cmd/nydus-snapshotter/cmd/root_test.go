@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/log"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 
@@ -25,18 +26,15 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/version"
 )
 
-var (
-	mockConfigPathEnvVar = "NYDUS_SNAPSHOTTER_TEST_CONFIG_PATH"
-)
-
 func TestRootCmd(t *testing.T) {
 	tests := []struct {
 		name   string
+		config string
 		args   []string
 		expect func(t *testing.T, out string, err error)
 	}{
 		{
-			name: "print the version",
+			name: "print the version without a config file",
 			args: []string{"--version"},
 			expect: func(t *testing.T, out string, err error) {
 				assert := assert.New(t)
@@ -45,12 +43,44 @@ func TestRootCmd(t *testing.T) {
 			},
 		},
 		{
-			name: "describe the install command",
+			name: "print help without a config file",
+			args: []string{"help"},
+			expect: func(t *testing.T, out string, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Contains(out, "--config")
+			},
+		},
+		{
+			name: "describe the install command without a config file",
 			args: []string{"install", "--help"},
 			expect: func(t *testing.T, out string, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.Contains(out, "--config")
+			},
+		},
+		{
+			name: "generate shell completion without a config file",
+			args: []string{"completion", "bash"},
+			expect: func(t *testing.T, out string, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+			},
+		},
+		{
+			name: "fail when the config file is missing",
+			expect: func(t *testing.T, out string, err error) {
+				assert := assert.New(t)
+				assert.ErrorIs(err, os.ErrNotExist)
+			},
+		},
+		{
+			name:   "fail when the config file is invalid",
+			config: "log:\n  level: loud\n",
+			expect: func(t *testing.T, out string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "invalid log.level")
 			},
 		},
 		{
@@ -74,13 +104,17 @@ func TestRootCmd(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
-			assert.NoError(t, os.WriteFile(path, []byte("log:\n  level: debug\n"), 0o644))
+			if tc.config != "" {
+				assert.NoError(t, os.WriteFile(path, []byte(tc.config), 0o644))
+			}
 
+			prevLevel := log.GetLevel()
 			out := &bytes.Buffer{}
 			rootCmd.SetOut(out)
 			rootCmd.SetErr(out)
 			rootCmd.SetArgs(append([]string{"--config", path}, tc.args...))
 			t.Cleanup(func() {
+				log.L.Logger.SetLevel(prevLevel)
 				for _, cmd := range []*cobra.Command{rootCmd, installCmd, uninstallCmd} {
 					for _, name := range []string{"config", "help", "version"} {
 						if flag := cmd.Flags().Lookup(name); flag != nil {
@@ -93,68 +127,6 @@ func TestRootCmd(t *testing.T) {
 
 			err := rootCmd.ExecuteContext(t.Context())
 			tc.expect(t, out.String(), err)
-		})
-	}
-}
-
-func TestInitConfig(t *testing.T) {
-	if path := os.Getenv(mockConfigPathEnvVar); path != "" {
-		configPath = path
-		initConfig()
-		return
-	}
-
-	tests := []struct {
-		name   string
-		config string
-		expect func(t *testing.T, out string, err error)
-	}{
-		{
-			name:   "config that loads",
-			config: "log:\n  level: debug\n",
-			expect: func(t *testing.T, out string, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-			},
-		},
-		{
-			name: "config that is missing",
-			expect: func(t *testing.T, out string, err error) {
-				assert := assert.New(t)
-				var exitErr *exec.ExitError
-				if assert.ErrorAs(err, &exitErr) {
-					assert.Equal(1, exitErr.ExitCode())
-				}
-
-				assert.Contains(out, "no such file or directory")
-			},
-		},
-		{
-			name:   "invalid config",
-			config: "log:\n  level: loud\n",
-			expect: func(t *testing.T, out string, err error) {
-				assert := assert.New(t)
-				var exitErr *exec.ExitError
-				if assert.ErrorAs(err, &exitErr) {
-					assert.Equal(1, exitErr.ExitCode())
-				}
-
-				assert.Contains(out, "invalid log.level")
-			},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "config.yaml")
-			if tc.config != "" {
-				assert.NoError(t, os.WriteFile(path, []byte(tc.config), 0o644))
-			}
-
-			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestInitConfig$")
-			cmd.Env = append(os.Environ(), mockConfigPathEnvVar+"="+path)
-			out, err := cmd.CombinedOutput()
-			tc.expect(t, string(out), err)
 		})
 	}
 }

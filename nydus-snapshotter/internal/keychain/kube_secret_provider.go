@@ -74,6 +74,7 @@ func newKubeSecretProvider(client kubernetes.Interface, labelSelector string, on
 			options.FieldSelector = fields.OneTermEqualSelector("type", string(corev1.SecretTypeDockerConfigJson)).String()
 			options.LabelSelector = labelSelector
 		}),
+		informers.WithTransform(provider.transformSecret),
 	)
 	provider.informer = factory.Core().V1().Secrets().Informer()
 
@@ -88,6 +89,40 @@ func newKubeSecretProvider(client kubernetes.Interface, labelSelector string, on
 
 	provider.synced = registration.HasSynced
 	return provider, nil
+}
+
+// transformSecret trims a Secret before it enters the informer cache: it drops
+// annotations, labels, non-data managedFields entries and data keys other than
+// .dockerconfigjson. It is idempotent as required by client-go.
+func (k *kubeSecretProvider) transformSecret(obj any) (any, error) {
+	kubeSecret, ok := obj.(*corev1.Secret)
+	if !ok {
+		return obj, nil
+	}
+
+	var data map[string][]byte
+	if raw, ok := kubeSecret.Data[corev1.DockerConfigJsonKey]; ok {
+		data = map[string][]byte{corev1.DockerConfigJsonKey: raw}
+	}
+
+	var managedFields []metav1.ManagedFieldsEntry
+	for _, entry := range kubeSecret.ManagedFields {
+		if k.hasDataFields(entry.FieldsV1) {
+			managedFields = append(managedFields, entry)
+		}
+	}
+
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              kubeSecret.Name,
+			Namespace:         kubeSecret.Namespace,
+			ResourceVersion:   kubeSecret.ResourceVersion,
+			CreationTimestamp: kubeSecret.CreationTimestamp,
+			ManagedFields:     managedFields,
+		},
+		Type: kubeSecret.Type,
+		Data: data,
+	}, nil
 }
 
 // hasDataFields reports whether a managedFields field set owns the secret's

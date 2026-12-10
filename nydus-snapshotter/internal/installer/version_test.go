@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -165,6 +166,46 @@ func TestInstaller_switchNydusBinaryVersion(t *testing.T) {
 				assert.Equal(mockNydusTarget, target)
 				assert.DirExists(filepath.Join(versionsDir, "3.0.0-previous"))
 				assert.NoDirExists(filepath.Join(versionsDir, "3.0.0-older"))
+			},
+		},
+		{
+			name: "keep an older version whose binary is still executing",
+			prepare: func(t *testing.T, versionsDir, link string) {
+				sleepPath, err := exec.LookPath("sleep")
+				assert.NoError(t, err)
+				sleepPath, err = filepath.EvalSymlinks(sleepPath)
+				assert.NoError(t, err)
+				sleepData, err := os.ReadFile(sleepPath)
+				assert.NoError(t, err)
+
+				for _, version := range []string{"3.0.0-running", "3.0.0-idle", "3.0.0-previous"} {
+					assert.NoError(t, os.Mkdir(filepath.Join(versionsDir, version), 0o755))
+				}
+
+				runningBin := filepath.Join(versionsDir, "3.0.0-running", filepath.Base(nydusBinary))
+				assert.NoError(t, os.WriteFile(runningBin, sleepData, 0o755))
+				idleBin := filepath.Join(versionsDir, "3.0.0-idle", filepath.Base(nydusBinary))
+				assert.NoError(t, os.WriteFile(idleBin, sleepData, 0o755))
+
+				proc := exec.Command(runningBin, "60")
+				assert.NoError(t, proc.Start())
+				t.Cleanup(func() {
+					_ = proc.Process.Kill()
+					_ = proc.Wait()
+				})
+
+				assert.NoError(t, os.MkdirAll(filepath.Dir(link), 0o755))
+				assert.NoError(t, os.Symlink(nydusBinaryVersionsDir+"/3.0.0-previous/nydus", link))
+			},
+			expect: func(t *testing.T, versionsDir, link string, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				target, err := os.Readlink(link)
+				assert.NoError(err)
+				assert.Equal(mockNydusTarget, target)
+				assert.DirExists(filepath.Join(versionsDir, "3.0.0-previous"))
+				assert.DirExists(filepath.Join(versionsDir, "3.0.0-running"))
+				assert.NoDirExists(filepath.Join(versionsDir, "3.0.0-idle"))
 			},
 		},
 		{

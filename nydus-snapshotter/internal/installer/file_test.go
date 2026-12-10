@@ -380,13 +380,30 @@ func TestInstaller_syncConfig(t *testing.T) {
 		expect func(t *testing.T, previous os.FileInfo, err error)
 	}{
 		{
-			name:   "copy a changed config without restarting",
+			name:   "copy a hot-reloadable config change without marking restart required",
 			update: map[string]string{config.DefaultPath: "cgroup:\n  memory_max: \"4GiB\"\n"},
 			expect: func(t *testing.T, previous os.FileInfo, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
+				data, err := os.ReadFile(filepath.Join(hostRootMount, config.DefaultPath))
+				assert.NoError(err)
+				assert.Equal("cgroup:\n  memory_max: \"4GiB\"\n", string(data))
+				info, err := os.Stat(filepath.Join(hostRootMount, config.DefaultPath))
+				if assert.NoError(err) {
+					assert.Equal(os.FileMode(0o644), info.Mode())
+				}
+
+				assert.NoFileExists(filepath.Join(hostRootMount, restartRequiredFile))
+			},
+		},
+		{
+			name:   "copy a restart-only config change and mark restart required",
+			update: map[string]string{config.DefaultPath: "log:\n  level: \"debug\"\n"},
+			expect: func(t *testing.T, previous os.FileInfo, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
 				for path, file := range map[string]fstest.MapFile{
-					config.DefaultPath:  {Data: []byte("cgroup:\n  memory_max: \"4GiB\"\n"), Mode: 0o644},
+					config.DefaultPath:  {Data: []byte("log:\n  level: \"debug\"\n"), Mode: 0o644},
 					restartRequiredFile: {Data: []byte{}, Mode: 0o644},
 				} {
 					data, err := os.ReadFile(filepath.Join(hostRootMount, path))

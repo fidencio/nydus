@@ -18,6 +18,9 @@ import (
 	"time"
 
 	"github.com/alecthomas/units"
+	"github.com/containerd/log"
+	"github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -865,61 +868,144 @@ func TestConfig_Paths(t *testing.T) {
 	}
 }
 
+func TestConfig_NeedsRestart(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(cfg *Config)
+		expect func(t *testing.T, needsRestart bool)
+	}{
+		{
+			name:   "identical config",
+			mutate: func(cfg *Config) {},
+			expect: func(t *testing.T, needsRestart bool) {
+				assert := assert.New(t)
+				assert.False(needsRestart)
+			},
+		},
+		{
+			name: "hot-reloaded cgroup and nydusd config",
+			mutate: func(cfg *Config) {
+				cfg.Cgroup.MemoryMax = 4 * units.GiB
+				cfg.Nydusd.Config.Prefetch.Scope = "ondemand"
+			},
+			expect: func(t *testing.T, needsRestart bool) {
+				assert := assert.New(t)
+				assert.False(needsRestart)
+			},
+		},
+		{
+			name: "installer section ignored by snapshotter",
+			mutate: func(cfg *Config) {
+				cfg.Installer.SyncInterval = 2 * time.Minute
+			},
+			expect: func(t *testing.T, needsRestart bool) {
+				assert := assert.New(t)
+				assert.False(needsRestart)
+			},
+		},
+		{
+			name: "log level requires restart",
+			mutate: func(cfg *Config) {
+				cfg.Log.Level = "debug"
+			},
+			expect: func(t *testing.T, needsRestart bool) {
+				assert := assert.New(t)
+				assert.True(needsRestart)
+			},
+		},
+		{
+			name: "cgroup slice requires restart",
+			mutate: func(cfg *Config) {
+				cfg.Cgroup.Slice = "system-other.slice"
+			},
+			expect: func(t *testing.T, needsRestart bool) {
+				assert := assert.New(t)
+				assert.True(needsRestart)
+			},
+		},
+		{
+			name: "storage dir requires restart",
+			mutate: func(cfg *Config) {
+				cfg.Nydusd.Config.Storage.Dir = "/data/cache"
+			},
+			expect: func(t *testing.T, needsRestart bool) {
+				assert := assert.New(t)
+				assert.True(needsRestart)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			current := New()
+			next := New()
+			tc.mutate(next)
+			tc.expect(t, current.NeedsRestart(next))
+		})
+	}
+}
+
 func TestConfig_Watch(t *testing.T) {
 	tests := []struct {
 		name   string
 		update string
 		err    error
-		expect func(t *testing.T, reloaded []*Config)
+		expect func(t *testing.T, reloaded []*Config, warnings int)
 	}{
 		{
 			name:   "reload a changed config",
 			update: "cgroup:\n  memory_max: \"4GiB\"\n",
-			expect: func(t *testing.T, reloaded []*Config) {
+			expect: func(t *testing.T, reloaded []*Config, warnings int) {
 				assert := assert.New(t)
 				assert.Len(reloaded, 1)
 				assert.Equal(4*units.GiB, reloaded[0].Cgroup.MemoryMax)
+				assert.Zero(warnings)
 			},
 		},
 		{
 			name:   "pass a config that fails to apply once",
 			update: "cgroup:\n  memory_max: \"4GiB\"\n",
 			err:    errors.New("foo"),
-			expect: func(t *testing.T, reloaded []*Config) {
+			expect: func(t *testing.T, reloaded []*Config, warnings int) {
 				assert := assert.New(t)
 				assert.Len(reloaded, 1)
 				assert.Equal(4*units.GiB, reloaded[0].Cgroup.MemoryMax)
+				assert.Zero(warnings)
 			},
 		},
 		{
-			name:   "keep the running config on an invalid change",
+			name:   "keep the running config on an invalid change and warn once",
 			update: "cgroup:\n  memory_max: \"lots\"\n",
-			expect: func(t *testing.T, reloaded []*Config) {
+			expect: func(t *testing.T, reloaded []*Config, warnings int) {
 				assert := assert.New(t)
 				assert.Empty(reloaded)
+				assert.Equal(1, warnings)
 			},
 		},
 		{
-			name:   "leave a change that needs a restart to the restart",
+			name:   "leave a change that needs a restart to the restart and warn once",
 			update: "log:\n  level: debug\n",
-			expect: func(t *testing.T, reloaded []*Config) {
+			expect: func(t *testing.T, reloaded []*Config, warnings int) {
 				assert := assert.New(t)
 				assert.Empty(reloaded)
+				assert.Equal(1, warnings)
 			},
 		},
 		{
 			name:   "ignore a rewrite of the running config",
 			update: "log:\n  level: info\n",
-			expect: func(t *testing.T, reloaded []*Config) {
+			expect: func(t *testing.T, reloaded []*Config, warnings int) {
 				assert := assert.New(t)
 				assert.Empty(reloaded)
+				assert.Zero(warnings)
 			},
 		},
 		{
 			name: "keep the running config while the file is missing",
-			expect: func(t *testing.T, reloaded []*Config) {
+			expect: func(t *testing.T, reloaded []*Config, warnings int) {
 				assert := assert.New(t)
 				assert.Empty(reloaded)
+				assert.GreaterOrEqual(warnings, 1)
 			},
 		},
 	}
@@ -937,7 +1023,8 @@ func TestConfig_Watch(t *testing.T) {
 			}
 
 			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(t.Context())
+				logger, hook := test.NewNullLogger()
+				ctx, cancel := context.WithCancel(log.WithLogger(t.Context(), logrus.NewEntry(logger)))
 				var reloaded []*Config
 				go cfg.Watch(ctx, func(_ context.Context, cfg *Config) error {
 					reloaded = append(reloaded, cfg)
@@ -948,7 +1035,15 @@ func TestConfig_Watch(t *testing.T) {
 				synctest.Wait()
 				cancel()
 				synctest.Wait()
-				tc.expect(t, reloaded)
+
+				var warnings int
+				for _, entry := range hook.AllEntries() {
+					if entry.Level == logrus.WarnLevel {
+						warnings++
+					}
+				}
+
+				tc.expect(t, reloaded, warnings)
 			})
 		})
 	}

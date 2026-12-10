@@ -24,6 +24,20 @@ const (
 	// scrapers cannot amplify daemon socket fan-out.
 	maxRequestsInFlight = 4
 
+	// readHeaderTimeout bounds reading request headers to guard against slow
+	// clients tying up connections.
+	readHeaderTimeout = 5 * time.Second
+
+	// readTimeout bounds reading the entire request.
+	readTimeout = 10 * time.Second
+
+	// writeTimeout bounds writing the response, longer than fs.Gather's
+	// timeout so slow clients cannot pin MaxRequestsInFlight slots.
+	writeTimeout = 30 * time.Second
+
+	// idleTimeout bounds keeping idle keep-alive connections open.
+	idleTimeout = 60 * time.Second
+
 	// shutdownTimeout bounds draining requests on stop.
 	shutdownTimeout = 10 * time.Second
 )
@@ -54,7 +68,11 @@ func NewServer(addr string, daemons prometheus.Gatherer) (*Server, error) {
 
 	return &Server{
 		server: &http.Server{
-			Handler: mux,
+			Handler:           mux,
+			ReadHeaderTimeout: readHeaderTimeout,
+			ReadTimeout:       readTimeout,
+			WriteTimeout:      writeTimeout,
+			IdleTimeout:       idleTimeout,
 		},
 		listener: listener,
 	}, nil

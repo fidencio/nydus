@@ -45,6 +45,10 @@ type file struct {
 	// change between two reads, so a validated file is installed from the
 	// bytes that were validated.
 	data []byte
+
+	// restartOnChange reports whether changing this file requires restarting
+	// the snapshotter service.
+	restartOnChange bool
 }
 
 // open returns the content.
@@ -152,10 +156,9 @@ func (f *file) write(containerPath string) (err error) {
 }
 
 // syncConfig copies the config files onto the host without restarting the
-// snapshotter. A changed config.yaml writes the restart-required file. The
-// next install, run by the rollout the ConfigMap checksum triggers, finds
-// the host config already in place and restarts the service because of that
-// file, so keys the snapshotter cannot reload still apply.
+// snapshotter. A config.yaml change outside the hot-reloaded keys writes the
+// restart-required file so the next install restarts the service; a change
+// limited to hot-reloaded keys does not.
 func (i *Installer) syncConfig(ctx context.Context) error {
 	files, err := i.configFiles()
 	if err != nil {
@@ -179,21 +182,37 @@ func (i *Installer) syncConfig(ctx context.Context) error {
 // its version, so running daemons keep the binary they started with.
 func (i *Installer) binaryFiles(version string) []file {
 	return []file{
-		{hostPath: filepath.Join(nydusBinaryVersionsDir, version, filepath.Base(nydusBinary)), perm: 0o755, src: nydusBinary},
-		{hostPath: nydusSnapshotterBinary, perm: 0o755, src: nydusSnapshotterBinary},
+		{
+			hostPath: filepath.Join(nydusBinaryVersionsDir, version, filepath.Base(nydusBinary)),
+			perm:     0o755,
+			src:      nydusBinary,
+		},
+		{
+			hostPath:        nydusSnapshotterBinary,
+			perm:            0o755,
+			src:             nydusSnapshotterBinary,
+			restartOnChange: true,
+		},
 	}
 }
 
 // unitFiles returns the systemd unit files to install.
 func (i *Installer) unitFiles() []file {
 	return []file{
-		{hostPath: filepath.Join(unitDir, nydusSnapshotterServiceUnit), perm: 0o644, src: filepath.Join(unitDir, nydusSnapshotterServiceUnit)},
+		{
+			hostPath:        filepath.Join(unitDir, nydusSnapshotterServiceUnit),
+			perm:            0o644,
+			src:             filepath.Join(unitDir, nydusSnapshotterServiceUnit),
+			restartOnChange: true,
+		},
 	}
 }
 
 // configFiles returns the config file to install, validated before anything
 // touches the host so a broken ConfigMap leaves the running snapshotter
-// alone.
+// alone. Only changes outside the hot-reloaded cgroup and nydusd.config keys
+// require a restart; a missing or unparseable host config conservatively
+// requires one.
 func (i *Installer) configFiles() ([]file, error) {
 	// Read the config file as it is now: a ConfigMap update may have changed
 	// it since the installer started.
@@ -202,11 +221,25 @@ func (i *Installer) configFiles() ([]file, error) {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
 
-	if err := config.New().Parse(data); err != nil {
+	next := config.New()
+	if err := next.Parse(data); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 
-	return []file{{hostPath: config.DefaultPath, perm: 0o644, data: data}}, nil
+	restartOnChange := true
+	if containerPath, err := i.containerPath(config.DefaultPath); err == nil {
+		current := config.New()
+		if err := current.Load(containerPath); err == nil {
+			restartOnChange = current.NeedsRestart(next)
+		}
+	}
+
+	return []file{{
+		hostPath:        config.DefaultPath,
+		perm:            0o644,
+		data:            data,
+		restartOnChange: restartOnChange,
+	}}, nil
 }
 
 // certsFiles returns the certs.d files to install, validated as configFiles
@@ -254,62 +287,50 @@ func (i *Installer) certsFiles() ([]file, error) {
 //
 //	[1] diff each file by sha256 digest & mode ─▶ changedFiles
 //
-//	[2] if unit/binary/config.yaml changed:
+//	[2] if any changed file has restartOnChange:
 //	    write  /run/nydus-snapshotter/restart-required
 //
 //	[3] atomically write each file in changedFiles onto the host
 func (i *Installer) installFiles(ctx context.Context, files []file) error {
 	var changedFiles []file
-	for _, file := range files {
-		containerPath, err := i.containerPath(file.hostPath)
+	var restart bool
+	for _, f := range files {
+		containerPath, err := i.containerPath(f.hostPath)
 		if err != nil {
 			return err
 		}
 
-		installed, err := file.installed(containerPath)
+		installed, err := f.installed(containerPath)
 		if err != nil {
 			return err
 		}
 
 		if !installed {
-			changedFiles = append(changedFiles, file)
+			changedFiles = append(changedFiles, f)
+			restart = restart || f.restartOnChange
 		}
 	}
 
-	if i.shouldRestart(changedFiles) {
+	if restart {
 		if err := i.writeRestartRequiredFile(); err != nil {
 			return err
 		}
 	}
 
-	for _, file := range changedFiles {
-		containerPath, err := i.containerPath(file.hostPath)
+	for _, f := range changedFiles {
+		containerPath, err := i.containerPath(f.hostPath)
 		if err != nil {
 			return err
 		}
 
-		if err := file.write(containerPath); err != nil {
+		if err := f.write(containerPath); err != nil {
 			return err
 		}
 
-		log.G(ctx).WithField("path", file.hostPath).Info("installed file")
+		log.G(ctx).WithField("path", f.hostPath).Info("installed file")
 	}
 
 	return nil
-}
-
-// shouldRestart reports whether a changed file is one the service reads only
-// at start: its unit file, its binary or config.yaml. certs.d and nydus
-// binaries are read per daemon start.
-func (i *Installer) shouldRestart(changedFiles []file) bool {
-	for _, file := range changedFiles {
-		switch file.hostPath {
-		case filepath.Join(unitDir, nydusSnapshotterServiceUnit), nydusSnapshotterBinary, config.DefaultPath:
-			return true
-		}
-	}
-
-	return false
 }
 
 // restartRequired reports whether the restart-required file exists.

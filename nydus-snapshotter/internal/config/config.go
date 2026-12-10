@@ -540,6 +540,14 @@ func (c *Config) Load(path string) error {
 	return nil
 }
 
+// NeedsRestart reports whether replacing c with next changes any setting that
+// applies only on a restart: anything outside the hot-reloaded cgroup and
+// nydusd.config keys and the installer section.
+func (c *Config) NeedsRestart(next *Config) bool {
+	_, _, restartOnly := c.reload(*next)
+	return restartOnly
+}
+
 // Reload reads the file c was loaded from again and returns c with the
 // settings of the file that apply without a restart. It reports whether the
 // returned config differs from c, and whether the file changes a setting
@@ -566,6 +574,14 @@ func (c *Config) Reload() (cfg *Config, changed, restartOnly bool, err error) {
 	if err := next.Parse(data); err != nil {
 		return nil, false, false, fmt.Errorf("load config %s: %w", c.path, err)
 	}
+
+	reloaded, changed, restartOnly := c.reload(*next)
+	return reloaded, changed, restartOnly, nil
+}
+
+// reload merges next's hot-reloadable settings onto c and reports whether the
+// merged config differs from c and whether next changes any restart-only key.
+func (c *Config) reload(next Config) (*Config, bool, bool) {
 	next.path = c.path
 	next.Installer = c.Installer
 
@@ -575,14 +591,16 @@ func (c *Config) Reload() (cfg *Config, changed, restartOnly bool, err error) {
 	reloaded.Nydusd.Config = next.Nydusd.Config
 	reloaded.Nydusd.Config.RuntimeDir = c.Nydusd.Config.RuntimeDir
 	reloaded.Nydusd.Config.Storage.Dir = c.Nydusd.Config.Storage.Dir
-	return &reloaded, !reflect.DeepEqual(&reloaded, c), !reflect.DeepEqual(&reloaded, next), nil
+	return &reloaded, !reflect.DeepEqual(&reloaded, c), !reflect.DeepEqual(&reloaded, &next)
 }
 
 // Watch polls the file c was loaded from and calls onChange with every
 // reloaded config that differs from the running one, until ctx is done. A file
 // that fails to load keeps the running config, and a config onChange fails to
-// apply is logged and not passed again. Polling survives the symlink swap of a
-// ConfigMap update, which fsnotify watches miss.
+// apply is logged and not passed again. Unchanged file bytes are skipped so an
+// invalid or restart-only edit is parsed and warned once until the file changes
+// again. Polling survives the symlink swap of a ConfigMap update, which
+// fsnotify watches miss.
 func (c *Config) Watch(ctx context.Context, onChange func(context.Context, *Config) error) {
 	if c.path == "" {
 		return
@@ -592,6 +610,7 @@ func (c *Config) Watch(ctx context.Context, onChange func(context.Context, *Conf
 	defer ticker.Stop()
 
 	cfg := c
+	var previousData []byte
 	for {
 		select {
 		case <-ctx.Done():
@@ -599,12 +618,24 @@ func (c *Config) Watch(ctx context.Context, onChange func(context.Context, *Conf
 		case <-ticker.C:
 		}
 
-		reloaded, changed, restartOnly, err := cfg.Reload()
+		data, err := os.ReadFile(cfg.path)
 		if err != nil {
 			log.G(ctx).WithError(err).Warn("reload config, keeping the running one")
 			continue
 		}
 
+		if len(data) == 0 || bytes.Equal(data, previousData) {
+			continue
+		}
+
+		previousData = data
+		next := &Config{}
+		if err := next.Parse(data); err != nil {
+			log.G(ctx).WithError(fmt.Errorf("load config %s: %w", cfg.path, err)).Warn("reload config, keeping the running one")
+			continue
+		}
+
+		reloaded, changed, restartOnly := cfg.reload(*next)
 		if restartOnly {
 			log.G(ctx).Warn("config changes outside cgroup and nydusd.config apply after a restart")
 		}

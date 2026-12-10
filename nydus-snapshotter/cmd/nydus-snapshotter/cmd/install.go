@@ -8,7 +8,9 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 
+	"github.com/containerd/log"
 	"github.com/spf13/cobra"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
@@ -26,6 +28,15 @@ var installCmd = &cobra.Command{
 	DisableAutoGenTag: true,
 	SilenceUsage:      true,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg := config.New()
+		if err := cfg.Load(configPath); err != nil {
+			return err
+		}
+
+		if err := log.SetLevel(cfg.Log.Level); err != nil {
+			return fmt.Errorf("set log level: %w", err)
+		}
+
 		return runInstall(cmd.Context(), cfg)
 	},
 }

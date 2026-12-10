@@ -356,6 +356,69 @@ func TestKubeSecretProvider_hasDataFields(t *testing.T) {
 	}
 }
 
+func TestKubeSecretProvider_transformSecret(t *testing.T) {
+	createdAt := metav1.NewTime(time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC))
+
+	tests := []struct {
+		name   string
+		obj    any
+		expect func(t *testing.T, got any, err error)
+	}{
+		{
+			name: "strip annotations labels non-data managedFields and extra data",
+			obj: func() *corev1.Secret {
+				s := mockSecret("a", "y", "7", "registry.example.com", "a")
+				s.CreationTimestamp = createdAt
+				s.Annotations = map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "{}"}
+				s.Finalizers = []string{"example.com/finalizer"}
+				s.Data["extra"] = []byte("unused")
+				s.ManagedFields = []metav1.ManagedFieldsEntry{
+					{Manager: "creator", Time: &mockUpdatedAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data":{}}`)}},
+					{Manager: "labeler", Time: &mockUpdatedAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:labels":{}}}`)}},
+				}
+				return s
+			}(),
+			expect: func(t *testing.T, got any, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				s, ok := got.(*corev1.Secret)
+				if !assert.True(ok) {
+					return
+				}
+
+				assert.Equal("a", s.Namespace)
+				assert.Equal("y", s.Name)
+				assert.Equal("7", s.ResourceVersion)
+				assert.Equal(createdAt, s.CreationTimestamp)
+				assert.Equal(corev1.SecretTypeDockerConfigJson, s.Type)
+				assert.Nil(s.Annotations)
+				assert.Nil(s.Labels)
+				assert.Nil(s.Finalizers)
+				assert.Len(s.Data, 1)
+				assert.Contains(s.Data, corev1.DockerConfigJsonKey)
+				assert.Len(s.ManagedFields, 1)
+				assert.Equal("creator", s.ManagedFields[0].Manager)
+			},
+		},
+		{
+			name: "pass through non-secret objects",
+			obj:  "not a secret",
+			expect: func(t *testing.T, got any, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Equal("not a secret", got)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := (&kubeSecretProvider{}).transformSecret(tc.obj)
+			tc.expect(t, got, err)
+		})
+	}
+}
+
 func TestNewKubeSecretProvider(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -364,11 +427,17 @@ func TestNewKubeSecretProvider(t *testing.T) {
 		expect        func(t *testing.T, k *kubeSecretProvider, client *fake.Clientset, err error)
 	}{
 		{
-			name:          "watch labelled secrets",
+			name:          "watch labelled secrets and trim cached objects",
 			labelSelector: "app=nydus",
 			objects: func() []*corev1.Secret {
-				labelled := mockSecret("a", "y", "1", "registry.example.com", "a")
+				labelled := mockUpdatedSecret("a", "y", "1", "registry.example.com", "a")
 				labelled.Annotations = map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "{}"}
+				labelled.Data["extra"] = []byte("unused")
+				labelled.ManagedFields = append(labelled.ManagedFields, metav1.ManagedFieldsEntry{
+					Manager:  "labeler",
+					Time:     &mockUpdatedAt,
+					FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:labels":{}}}`)},
+				})
 				unlabelled := mockSecret("a", "z", "1", "registry.example.com", "z")
 				unlabelled.Labels = nil
 				return []*corev1.Secret{labelled, unlabelled}
@@ -380,6 +449,16 @@ func TestNewKubeSecretProvider(t *testing.T) {
 				creds := k.lookup(mockRegistryTarget)
 				assert.Len(creds, 1)
 				assert.Equal("a", creds[0].Username)
+
+				obj, exists, err := k.informer.GetStore().GetByKey("a/y")
+				assert.NoError(err)
+				if assert.True(exists) {
+					cached := obj.(*corev1.Secret)
+					assert.Nil(cached.Annotations)
+					assert.Nil(cached.Labels)
+					assert.Len(cached.Data, 1)
+					assert.Len(cached.ManagedFields, 1)
+				}
 			},
 		},
 		{

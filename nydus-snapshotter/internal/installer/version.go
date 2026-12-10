@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/containerd/log"
 	utilversion "k8s.io/apimachinery/pkg/util/version"
@@ -103,9 +104,9 @@ func (i *Installer) switchNydusBinaryVersion(ctx context.Context, version string
 }
 
 // pruneNydusBinaryVersions removes the nydus version dirs of containerVersionsDir
-// other than keep. Running daemons keep the inode of the binary they started
-// with, and nothing restarts them; the version nydusd.binary linked to before
-// is kept for a daemon start that resolved it just before the switch.
+// other than keep and any version whose binary is still being executed by a
+// running daemon. The version nydusd.binary linked to before is kept for a
+// daemon start that resolved it just before the switch.
 func (i *Installer) pruneNydusBinaryVersions(ctx context.Context, containerVersionsDir string, keep ...string) error {
 	entries, err := os.ReadDir(containerVersionsDir)
 	if err != nil {
@@ -119,6 +120,11 @@ func (i *Installer) pruneNydusBinaryVersions(ctx context.Context, containerVersi
 		}
 
 		path := filepath.Join(containerVersionsDir, entry.Name())
+		if i.nydusBinaryInUse(filepath.Join(path, filepath.Base(nydusBinary))) {
+			log.G(ctx).WithField("version", entry.Name()).Info("keep nydus version still in use")
+			continue
+		}
+
 		if err := os.RemoveAll(path); err != nil {
 			return fmt.Errorf("remove %s: %w", path, err)
 		}
@@ -127,4 +133,19 @@ func (i *Installer) pruneNydusBinaryVersions(ctx context.Context, containerVersi
 	}
 
 	return nil
+}
+
+// nydusBinaryInUse reports whether a running process is executing path. The
+// kernel denies O_WRONLY opens on an executed binary's inode with ETXTBSY
+// across mount and PID namespaces, so the installer detects running host
+// daemons without hostPID.
+func (i *Installer) nydusBinaryInUse(path string) bool {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err == nil {
+		// Opened only to probe ETXTBSY without writing; close error is harmless.
+		_ = f.Close()
+		return false
+	}
+
+	return errors.Is(err, syscall.ETXTBSY)
 }

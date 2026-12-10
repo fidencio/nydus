@@ -131,6 +131,10 @@ func TestNewServer(t *testing.T) {
 			expect: func(t *testing.T, s *Server, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
+				assert.Equal(readHeaderTimeout, s.server.ReadHeaderTimeout)
+				assert.Equal(readTimeout, s.server.ReadTimeout)
+				assert.Equal(writeTimeout, s.server.WriteTimeout)
+				assert.Equal(idleTimeout, s.server.IdleTimeout)
 				assert.NoError(s.listener.Close())
 			},
 		},
