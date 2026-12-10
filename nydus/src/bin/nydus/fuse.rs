@@ -349,7 +349,7 @@ impl FuseCommand {
         // service manager.
         notifier.ready();
 
-        let mut prefetch_stop = None;
+        let mut prefetch_interrupt = None;
         if prefetch_scope == PrefetchScope::None {
             info!("blob prefetch disabled (enable with --prefetch or the config's prefetch.scope)");
         } else if cache_dir.is_none() {
@@ -362,10 +362,10 @@ impl FuseCommand {
                 prefetch_scope,
                 prefetch_timeout,
             );
-            let stop = prefetcher.stop_flag();
+            let interrupt = prefetcher.interrupt();
             match prefetcher.spawn() {
                 Ok(_handle) => {
-                    prefetch_stop = Some(stop);
+                    prefetch_interrupt = Some(interrupt);
                     info!(
                         "started blob prefetch (concurrent_blob_count={}, scope={:?})",
                         prefetch_concurrent_blob_count, prefetch_scope
@@ -378,8 +378,8 @@ impl FuseCommand {
         let result = session.serve(&notifier);
 
         // The filesystem is unmounted: wind down the detached prefetch thread.
-        if let Some(stop) = prefetch_stop {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(interrupt) = prefetch_interrupt {
+            interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
         result

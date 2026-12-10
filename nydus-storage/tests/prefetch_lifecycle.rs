@@ -63,7 +63,7 @@ fn spawn_after_stop_opens_no_metadata_and_reads_nothing() {
             scope,
             Duration::from_secs(1),
         );
-        prefetcher.stop_flag().store(true, Ordering::Relaxed);
+        prefetcher.interrupt().store(true, Ordering::Relaxed);
 
         prefetcher.spawn().unwrap().join().unwrap();
 
@@ -87,11 +87,11 @@ fn spawn_stopped_during_a_read_finishes_only_the_inflight_blob_and_releases_cach
         PrefetchScope::All,
         Duration::from_secs(1),
     );
-    let stop = prefetcher.stop_flag();
+    let interrupt = prefetcher.interrupt();
 
     let handle = prefetcher.spawn().unwrap();
     wait_for(|| !backend.reads().is_empty());
-    stop.store(true, Ordering::Relaxed);
+    interrupt.store(true, Ordering::Relaxed);
     drop(caches);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || tx.send(handle.join()).unwrap());
@@ -116,11 +116,11 @@ fn spawn_stopped_during_priority_metadata_skips_the_remaining_priority_blobs() {
         PrefetchScope::All,
         Duration::from_secs(1),
     );
-    let stop = prefetcher.stop_flag();
+    let interrupt = prefetcher.interrupt();
 
     let handle = prefetcher.spawn().unwrap();
     wait_for(|| backend.metadata_calls() == 1);
-    stop.store(true, Ordering::Relaxed);
+    interrupt.store(true, Ordering::Relaxed);
     handle.join().unwrap();
 
     assert_eq!(backend.metadata_calls(), 1);
@@ -151,11 +151,11 @@ fn spawn_stopped_during_the_priority_scan_joins_delayed_metadata_openers() {
         PrefetchScope::Ondemand,
         Duration::from_secs(1),
     );
-    let stop = prefetcher.stop_flag();
+    let interrupt = prefetcher.interrupt();
 
     let handle = prefetcher.spawn().unwrap();
     wait_for(|| backend.metadata_calls() >= 2);
-    stop.store(true, Ordering::Relaxed);
+    interrupt.store(true, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || tx.send(handle.join()).unwrap());
     rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();

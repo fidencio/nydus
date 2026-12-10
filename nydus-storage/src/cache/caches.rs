@@ -319,6 +319,18 @@ impl BlobCaches {
         Ok(self.cache(blob_index, ReadKind::Prefetch)?.is_ondemand())
     }
 
+    /// Returns `(cached_bytes, content_length)` for `blob_index` if its cache
+    /// is already open, without triggering a cold open.
+    pub fn cached_bytes(&self, blob_index: u16) -> Option<(u64, u64)> {
+        self.slots
+            .get(&blob_index)?
+            .cache
+            .try_read()
+            .ok()?
+            .as_ref()?
+            .cached_bytes()
+    }
+
     /// Prefetch every chunk group of the blob identified by `blob_index`.
     /// An ondemand blob is streamed group by group into the
     /// source blobs' caches instead of filling its own. Up to `workers`

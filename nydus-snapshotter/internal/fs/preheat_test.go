@@ -25,6 +25,7 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
+	storemocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd"
 	systemdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd/mocks"
 )
@@ -203,7 +204,7 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
-					return err == nil && preheat.State == PreheatStateRunning
+					return err == nil && preheat.State == PreheatStateRunning && len(preheat.Blobs) > 0
 				}, time.Second, time.Millisecond)
 				first, err := f.StatPreheat(mockChainID)
 				assert.NoError(err)
@@ -675,13 +676,11 @@ func TestFileSystem_StatPreheat(t *testing.T) {
 			name:    "running preheat with live progress",
 			chainID: mockChainID,
 			prepare: func(t *testing.T, f *fileSystem) {
-				dir := f.cfg.Load().PreheatRuntimeDir(mockID)
-				assert.NoError(t, os.MkdirAll(dir, 0o700))
-				assert.NoError(t, writeMockPreheatState(dir, mockPreheatRunning))
 				f.preheater.jobs[daemonID(mockID)] = &Preheat{
 					State:     PreheatStateRunning,
+					Blobs:     mockPreheatRunning.Blobs,
 					CreatedAt: time.Now().Add(-time.Minute),
-					UpdatedAt: time.Now().Add(-time.Minute),
+					UpdatedAt: mockPreheatRunning.UpdatedAt,
 				}
 			},
 			expect: func(t *testing.T, preheat *Preheat, err error) {
@@ -689,24 +688,6 @@ func TestFileSystem_StatPreheat(t *testing.T) {
 				assert.NoError(err)
 				assert.Equal(PreheatStateRunning, preheat.State)
 				assert.Equal(mockPreheatRunning.Blobs, preheat.Blobs)
-			},
-		},
-		{
-			name:    "state file that is not json",
-			chainID: mockChainID,
-			prepare: func(t *testing.T, f *fileSystem) {
-				dir := f.cfg.Load().PreheatRuntimeDir(mockID)
-				assert.NoError(t, os.MkdirAll(dir, 0o700))
-				assert.NoError(t, os.WriteFile(filepath.Join(dir, preheatStateFile), []byte("foo"), 0o600))
-				f.preheater.jobs[daemonID(mockID)] = &Preheat{
-					State:     PreheatStateRunning,
-					CreatedAt: time.Now(),
-					UpdatedAt: time.Now(),
-				}
-			},
-			expect: func(t *testing.T, preheat *Preheat, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "decode ")
 			},
 		},
 	}
@@ -722,6 +703,44 @@ func TestFileSystem_StatPreheat(t *testing.T) {
 			tc.expect(t, preheat, err)
 		})
 	}
+}
+
+func TestPreheater_finishJobKeepsProgressVisibleUntilPublished(t *testing.T) {
+	assert := assert.New(t)
+	ctl := gomock.NewController(t)
+	defer ctl.Finish()
+
+	f, _ := newTestPreheatFS(t, systemdmocks.NewMockSystemd(ctl))
+	records := storemocks.NewMockStore(ctl)
+	f.store = records
+	dir := f.cfg.Load().PreheatRuntimeDir(mockID)
+	assert.NoError(os.MkdirAll(dir, 0o700))
+	assert.NoError(os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("secret"), 0o600))
+	assert.NoError(writeMockPreheatState(dir, mockPreheatSucceeded))
+
+	job := &Preheat{
+		State:     PreheatStateRunning,
+		Blobs:     mockPreheatRunning.Blobs,
+		CreatedAt: time.Now().Add(-time.Minute),
+		UpdatedAt: mockPreheatRunning.UpdatedAt,
+	}
+	f.preheater.jobs[daemonID(mockID)] = job
+
+	records.EXPECT().UpdateBlobs([]string{mockBlobID, mockOtherBlobID}, gomock.Any()).DoAndReturn(func([]string, func(*store.Blob)) error {
+		assert.NoDirExists(dir)
+		preheat, err := f.StatPreheat(mockChainID)
+		assert.NoError(err)
+		assert.Equal(PreheatStateRunning, preheat.State)
+		assert.Equal(mockPreheatRunning.Blobs, preheat.Blobs)
+		return nil
+	}).Times(1)
+
+	f.preheater.finishJob(t.Context(), daemonID(mockID), job, dir, nil)
+
+	preheat, err := f.StatPreheat(mockChainID)
+	assert.NoError(err)
+	assert.Equal(PreheatStateSucceeded, preheat.State)
+	assert.Equal(mockPreheatSucceeded.Blobs, preheat.Blobs)
 }
 
 func TestPreheater_cleanupStale(t *testing.T) {

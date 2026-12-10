@@ -1676,7 +1676,7 @@ mod tests {
         let runtime_dir = tempdir().unwrap();
         let origin = OriginStub::serve(&["206 Partial Content"], b"abcd".to_vec());
         let config: Config = serde_yaml::from_str(&format!(
-            "runtime_dir: {}\nbackend:\n  type: registry\n  config:\n    addr: http://{}\n    repository: library/ubuntu\n    dragonfly:\n      scheduler_endpoint: http://127.0.0.1:1\nprefetch:\n  request_timeout: 100ms\n",
+            "runtime_dir: {}\nbackend:\n  type: registry\n  config:\n    addr: http://{}\n    repository: library/ubuntu\n    dragonfly:\n      scheduler_endpoint: http://127.0.0.1:1\n      request_read_timeout: 100ms\n",
             runtime_dir.path().display(),
             origin.addr
         ))

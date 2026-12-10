@@ -44,8 +44,8 @@ pub struct BlobPrefetcher {
     scope: PrefetchScope,
     /// Per-blob prefetch timeout; `0s` disables the bound.
     timeout: Duration,
-    /// Cooperative stop flag: once raised, no new prefetch work is started.
-    stop: Arc<AtomicBool>,
+    /// Cooperative interrupt flag: once raised, no new prefetch work is started.
+    interrupt: Arc<AtomicBool>,
     /// Observer of every blob's prefetch result, see [`Self::with_observer`].
     observer: Option<PrefetchObserver>,
 }
@@ -81,13 +81,13 @@ impl BlobPrefetcher {
             threads: threads.max(1),
             scope,
             timeout,
-            stop: Arc::new(AtomicBool::new(false)),
+            interrupt: Arc::new(AtomicBool::new(false)),
             observer: None,
         }
     }
 
     /// Reports the result of every blob's prefetch to `observer`, on the
-    /// thread that prefetched the blob. With the stop flag, a caller that
+    /// thread that prefetched the blob. With the interrupt flag, a caller that
     /// needs every blob can stop at the first one that fails instead of
     /// having it skipped.
     pub fn with_observer(
@@ -98,15 +98,15 @@ impl BlobPrefetcher {
         self
     }
 
-    /// A handle to this prefetcher's stop flag. Storing `true` makes the
-    /// prefetcher stop starting new work, so a detached prefetch thread can
-    /// be wound down on unmount.
-    pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        self.stop.clone()
+    /// Returns a handle to this prefetcher's interrupt flag. Storing `true`
+    /// prevents new prefetch work from starting so a detached prefetch thread
+    /// can wind down on unmount or failure.
+    pub fn interrupt(&self) -> Arc<AtomicBool> {
+        self.interrupt.clone()
     }
 
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+    fn is_interrupted(&self) -> bool {
+        self.interrupt.load(Ordering::Relaxed)
     }
 
     /// Open every blob's cache on a small worker pool, priority blobs first,
@@ -124,11 +124,11 @@ impl BlobPrefetcher {
         for _ in 0..worker_count {
             let blobs = self.caches.clone();
             let queue = queue.clone();
-            let stop = self.stop.clone();
+            let interrupt = self.interrupt.clone();
             let handle = thread::Builder::new()
                 .name("nydus_blob_open".to_string())
                 .spawn(move || loop {
-                    if stop.load(Ordering::Relaxed) {
+                    if interrupt.load(Ordering::Relaxed) {
                         break;
                     }
                     let blob_index = queue.lock().unwrap().pop();
@@ -163,7 +163,7 @@ impl BlobPrefetcher {
     /// the remaining blobs through a worker pool. Per-blob failures are
     /// logged and skipped.
     pub fn run(mut self) {
-        if self.scope == PrefetchScope::None || self.stopped() {
+        if self.scope == PrefetchScope::None || self.is_interrupted() {
             return;
         }
 
@@ -189,9 +189,10 @@ impl BlobPrefetcher {
             .priority
             .iter()
             .map(|&blob_index| {
-                if self.stopped() {
+                if self.is_interrupted() {
                     return false;
                 }
+
                 match self.caches.is_ondemand(blob_index) {
                     Ok(ondemand) => ondemand,
                     Err(err) => {
@@ -208,6 +209,7 @@ impl BlobPrefetcher {
                 } else {
                     PrefetchScope::All
                 };
+
                 info!("prefetch scope auto resolved to {:?}", resolved);
                 resolved
             }
@@ -224,6 +226,7 @@ impl BlobPrefetcher {
             .filter(|&(_, ondemand)| ondemand)
             .map(|(index, _)| index)
             .collect();
+
         if scope == PrefetchScope::All {
             phase1.extend(
                 priority_with_flag()
@@ -231,17 +234,21 @@ impl BlobPrefetcher {
                     .map(|(index, _)| index),
             );
         }
+
         for blob_index in phase1 {
-            if self.stopped() {
+            if self.is_interrupted() {
                 break;
             }
+
             let metrics = &self.caches.metrics().storage;
             let result = self
                 .caches
                 .prefetch_blob(blob_index, self.threads, self.timeout);
+
             if let Some(observer) = &self.observer {
                 observer(blob_index, &result);
             }
+
             match result {
                 Ok(()) => {
                     metrics.collect_prefetch_task_finished_metrics();
@@ -260,7 +267,7 @@ impl BlobPrefetcher {
 
         // Phase 2: remaining blobs, concurrent worker pool. Skipped unless the
         // scope resolved to "all".
-        if !self.stopped() && scope == PrefetchScope::All && !self.rest.is_empty() {
+        if !self.is_interrupted() && scope == PrefetchScope::All && !self.rest.is_empty() {
             let worker_count = self.threads.min(self.rest.len());
             let queue = Arc::new(Mutex::new(std::mem::take(&mut self.rest)));
             let timeout = self.timeout;
@@ -268,26 +275,30 @@ impl BlobPrefetcher {
             for _ in 0..worker_count {
                 let blobs = self.caches.clone();
                 let queue = queue.clone();
-                let stop = self.stop.clone();
+                let interrupt = self.interrupt.clone();
                 let observer = self.observer.clone();
                 let handle = thread::Builder::new()
                     .name("nydus_prefetch_worker".to_string())
                     .spawn(move || loop {
-                        if stop.load(Ordering::Relaxed) {
+                        if interrupt.load(Ordering::Relaxed) {
                             break;
                         }
+
                         let blob_index = {
                             let mut guard = queue.lock().unwrap();
                             guard.pop()
                         };
+
                         let Some(blob_index) = blob_index else {
                             break;
                         };
+
                         let metrics = &blobs.metrics().storage;
                         let result = blobs.prefetch_blob(blob_index, 1, timeout);
                         if let Some(observer) = &observer {
                             observer(blob_index, &result);
                         }
+
                         match result {
                             Ok(()) => {
                                 metrics.collect_prefetch_task_finished_metrics();
@@ -445,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn raised_stop_flag_skips_the_prefetch() {
+    fn raised_interrupt_skips_the_prefetch() {
         let backend_dir = tempdir().unwrap();
         let cache_dir = tempdir().unwrap();
         let (payload, meta) = test_payload();
@@ -459,7 +470,7 @@ mod tests {
             &payload,
             &meta,
         );
-        prefetcher.stop_flag().store(true, Ordering::SeqCst);
+        prefetcher.interrupt().store(true, Ordering::SeqCst);
 
         prefetcher.run();
 
@@ -616,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn observer_raising_the_stop_flag_skips_the_remaining_blobs() {
+    fn observer_raising_interrupt_skips_the_remaining_blobs() {
         let backend_dir = tempdir().unwrap();
         let cache_dir = tempdir().unwrap();
         let ids = [0xabu8, 0xcd].map(|byte| {
@@ -644,13 +655,13 @@ mod tests {
             rest: vec![2],
         };
         let prefetcher = BlobPrefetcher::new(caches, plan, 1, PrefetchScope::All, Duration::ZERO);
-        let stop = prefetcher.stop_flag();
+        let interrupt = prefetcher.interrupt();
         let failed = Arc::new(Mutex::new(Vec::new()));
         let observed = failed.clone();
         prefetcher
             .with_observer(move |blob_index, result| {
                 if result.is_err() {
-                    stop.store(true, Ordering::SeqCst);
+                    interrupt.store(true, Ordering::SeqCst);
                     observed.lock().unwrap().push(blob_index);
                 }
             })

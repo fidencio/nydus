@@ -204,10 +204,10 @@ impl NydusCore {
                 prefetch_scope,
                 prefetch_timeout,
             );
-            let stop_flag = prefetcher.stop_flag();
+            let interrupt = prefetcher.interrupt();
             match prefetcher.spawn() {
                 Ok(_handle) => {
-                    prefetch_stop = Some(stop_flag);
+                    prefetch_stop = Some(interrupt);
                     tracing::info!(
                         "nydus core: background prefetch started (scope={prefetch_scope:?})"
                     );

@@ -127,117 +127,120 @@ impl Preheat {
         progress.write(&state_file_path)?;
 
         // Download the blobs as a mount with `prefetch.scope: all` does. The
-        // observer raises the stop flag on the first failure so no further
+        // observer raises the interrupt flag on the first failure so no further
         // blob is started.
         let (tx, rx) = mpsc::channel();
-        let stop_flag = blob_prefetcher.stop_flag();
+        let interrupt = blob_prefetcher.interrupt();
         let observer_tx = tx.clone();
         let blob_prefetcher = blob_prefetcher.with_observer(move |blob_index, result| {
             let event = match result {
                 Ok(()) => Event::BlobFinished(blob_index),
                 Err(err) => {
-                    stop_flag.store(true, Ordering::Relaxed);
+                    interrupt.store(true, Ordering::Relaxed);
                     Event::BlobFailed(blob_index, nydus_error::report(err).to_string())
                 }
             };
+
             if observer_tx.send(event).is_err() {
                 debug!("preheat ended, dropped an event");
             }
         });
 
         // Open every blob cache first so sizes are known before downloads
-        // start and a rejected blob fails early. Blob metadata is small, so
-        // blobs are opened sequentially.
-        let worker_blob_caches = blob_caches.clone();
-        let worker_blob_indexes = blob_indexes.clone();
-        thread::Builder::new()
-            .name("nydus_preheat".to_string())
-            .spawn(move || {
-                for blob_index in worker_blob_indexes {
-                    if let Err(err) = worker_blob_caches.cache(blob_index, ReadKind::Prefetch) {
-                        if tx
-                            .send(Event::BlobFailed(
-                                blob_index,
-                                nydus_error::report(&err).to_string(),
-                            ))
-                            .is_err()
-                        {
-                            debug!("preheat ended, dropped an event");
+        // start and a rejected blob fails early. Scoped spawning joins the
+        // worker automatically before `run` returns.
+        let interrupt = blob_prefetcher.interrupt();
+        thread::scope(|scope| {
+            let (blob_caches, blob_indexes, interrupt) = (&blob_caches, &blob_indexes, &interrupt);
+            thread::Builder::new()
+                .name("nydus_preheat".to_string())
+                .spawn_scoped(scope, move || {
+                    for &blob_index in blob_indexes {
+                        if interrupt.load(Ordering::Relaxed) {
+                            return;
                         }
-                        return;
-                    }
-                }
-                if tx.send(Event::Ready).is_err() {
-                    debug!("preheat ended, dropped an event");
-                }
-                blob_prefetcher.run();
-            })
-            .context("failed to spawn the preheat thread")?;
 
-        // Track progress until the preheat thread exits and drops the last
-        // sender.
-        let mut ready = false;
-        loop {
-            let event = rx.recv_timeout(update_state_interval);
-            if matches!(event, Ok(Event::Ready)) {
-                ready = true;
-            }
-            if ready {
-                progress.update(&blob_caches, &blob_indexes);
+                        if let Err(err) = blob_caches.cache(blob_index, ReadKind::Prefetch) {
+                            if tx
+                                .send(Event::BlobFailed(
+                                    blob_index,
+                                    nydus_error::report(&err).to_string(),
+                                ))
+                                .is_err()
+                            {
+                                debug!("preheat ended, dropped an event");
+                            }
+                            return;
+                        }
+                    }
+
+                    blob_prefetcher.run();
+                })
+                .context("failed to spawn the preheat thread")?;
+
+            // Track progress until the preheat thread exits and drops the last
+            // sender.
+            loop {
+                let event = rx.recv_timeout(update_state_interval);
+                progress.update(blob_caches, blob_indexes);
+
+                match event {
+                    Ok(Event::BlobFinished(blob_index)) => {
+                        if let Some(position) =
+                            blob_indexes.iter().position(|index| *index == blob_index)
+                        {
+                            progress.blobs[position].is_finished = true;
+                        }
+                    }
+                    Ok(Event::BlobFailed(blob_index, reason)) => {
+                        let blob_name = match blob_ids.get(&blob_index) {
+                            Some(blob_id) => format!("blob sha256:{}", hex::encode(blob_id)),
+                            None => format!("blob {blob_index}"),
+                        };
+
+                        progress.fail(format!("{blob_name}: {reason}"));
+                        if let Err(err) = progress.write(&state_file_path) {
+                            error!("{}", err.report());
+                        }
+
+                        return Err(Error::Backend(progress.description));
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                if let Err(err) = progress.write(&state_file_path) {
+                    interrupt.store(true, Ordering::Relaxed);
+                    return Err(err);
+                }
             }
 
-            match event {
-                Ok(Event::BlobFinished(blob_index)) => {
-                    if let Some(position) =
-                        blob_indexes.iter().position(|index| *index == blob_index)
-                    {
-                        progress.blobs[position].is_finished = true;
-                    }
+            // Verify that every blob reported completion before marking success.
+            let (finished, count) = (progress.finished_blob_count(), progress.blobs.len());
+            if finished != count {
+                progress.fail(format!(
+                    "preheat ended with {finished} of {count} blobs downloaded"
+                ));
+
+                if let Err(err) = progress.write(&state_file_path) {
+                    error!("{}", err.report());
                 }
-                Ok(Event::BlobFailed(blob_index, reason)) => {
-                    let blob_name = match blob_ids.get(&blob_index) {
-                        Some(blob_id) => format!("blob sha256:{}", hex::encode(blob_id)),
-                        None => format!("blob {blob_index}"),
-                    };
-                    progress.fail(format!("{blob_name}: {reason}"));
-                    if let Err(err) = progress.write(&state_file_path) {
-                        error!("{}", err.report());
-                    }
-                    return Err(Error::Backend(progress.description));
-                }
-                Ok(Event::Ready) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+
+                return Err(Error::Runtime(progress.description));
             }
+
+            progress.state = State::Succeeded;
             progress.write(&state_file_path)?;
-        }
-
-        // Verify that every blob reported completion before marking success.
-        let (finished, count) = (progress.finished_blob_count(), progress.blobs.len());
-        if finished != count {
-            progress.fail(format!(
-                "preheat ended with {finished} of {count} blobs downloaded"
-            ));
-            if let Err(err) = progress.write(&state_file_path) {
-                error!("{}", err.report());
-            }
-            return Err(Error::Runtime(progress.description));
-        }
-
-        progress.state = State::Succeeded;
-        progress.write(&state_file_path)?;
-        info!(
-            "preheated {count} blobs, {} bytes",
-            progress.content_length()
-        );
-        Ok(())
+            info!(
+                "preheated {count} blobs, {} bytes",
+                progress.content_length()
+            );
+            Ok(())
+        })
     }
 }
 
 /// The event reported by the preheat worker thread.
 enum Event {
-    /// Every blob cache is initialized and downloading is about to start.
-    Ready,
-
     /// The blob at the index finished downloading.
     BlobFinished(u16),
 
@@ -343,14 +346,11 @@ impl Progress {
 
     /// Updates each blob's cached and total byte counts from `blob_caches`.
     ///
-    /// Raw devices and on-demand blobs have no local cache size and remain 0.
+    /// Unopened caches, raw devices, and on-demand blobs have no local cache
+    /// size and remain 0.
     fn update(&mut self, blob_caches: &BlobCaches, blob_indexes: &[u16]) {
         for (blob_index, blob) in blob_indexes.iter().zip(&mut self.blobs) {
-            let cached_bytes = blob_caches
-                .cache(*blob_index, ReadKind::Prefetch)
-                .ok()
-                .and_then(|cache| cache.cached_bytes());
-            if let Some((cached, total)) = cached_bytes {
+            if let Some((cached, total)) = blob_caches.cached_bytes(*blob_index) {
                 blob.content_length = total;
                 blob.finished_content_length = cached;
             }

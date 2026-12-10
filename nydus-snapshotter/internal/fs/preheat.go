@@ -242,9 +242,7 @@ func (p *preheater) PreheatImage(ctx context.Context, image *Image, credential *
 	return nil
 }
 
-// StatPreheat returns the state of the preheat of an image. A running preheat
-// reads its live blob progress from state.json; pending and finished preheats
-// are answered from memory.
+// StatPreheat returns the state of the preheat of an image from memory.
 func (p *preheater) StatPreheat(chainID string) (*Preheat, error) {
 	id, err := daemonIDFromChainID(chainID)
 	if err != nil {
@@ -254,31 +252,6 @@ func (p *preheater) StatPreheat(chainID string) (*Preheat, error) {
 	preheat := p.getJob(id)
 	if preheat == nil {
 		return nil, fmt.Errorf("preheat %s: %w", id.ChainID(), errdefs.ErrNotFound)
-	}
-
-	if preheat.State != PreheatStateRunning {
-		return preheat, nil
-	}
-
-	path := filepath.Join(p.fs.cfg.Load().PreheatRuntimeDir(string(id)), preheatStateFile)
-	state, err := p.loadState(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			// The process either has not written yet or just finished and had
-			// its directory removed, re-read memory to catch the transition.
-			if latestPreheat := p.getJob(id); latestPreheat != nil {
-				return latestPreheat, nil
-			}
-
-			return preheat, nil
-		}
-
-		return nil, err
-	}
-
-	preheat.Blobs = state.Blobs
-	if !state.UpdatedAt.IsZero() {
-		preheat.UpdatedAt = state.UpdatedAt
 	}
 
 	return preheat, nil
@@ -408,9 +381,29 @@ func (p *preheater) runJob(ctx context.Context, id daemonID, image *Image, ref *
 
 	// The poll fails only once the snapshotter stops. A failed check counts
 	// as still running: the connection to systemd is made again.
+	statePath := filepath.Join(dir, preheatStateFile)
 	if err := wait.PollUntilContextCancel(ctx, preheatPollInterval, false, func(ctx context.Context) (bool, error) {
 		state, err := p.fs.systemd.ActiveState(ctx, unit)
-		return err == nil && state.Stopped(), nil
+		if err == nil && state.Stopped() {
+			return true, nil
+		}
+
+		progress, err := p.loadState(statePath)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				log.G(ctx).WithError(err).WithField("unit", unit).Warn("load the state of a running preheat")
+			}
+
+			return false, nil
+		}
+
+		p.mu.Lock()
+		job.Blobs = progress.Blobs
+		if !progress.UpdatedAt.IsZero() {
+			job.UpdatedAt = progress.UpdatedAt
+		}
+		p.mu.Unlock()
+		return false, nil
 	}); err != nil {
 		p.stopJob(ctx, cfg, id, dir)
 		return
