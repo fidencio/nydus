@@ -100,7 +100,7 @@ func (f *fileSystem) newDaemon(cfg *config.Config, id daemonID) *daemon {
 //	    StartTransientUnit ─▶ nydusd-<chainID>.service (waits for READY=1)
 //
 //	[3] verify mount & inspect API v1
-//	    checkDaemonHealth  ─▶ Mounted(mnt) & GET /metrics
+//	    checkDaemonHealth  ─▶ Mounted(mnt) & GET /healthy
 //	    GetDaemon          ─▶ GET /api/v1/daemon (version, capabilities)
 //
 //	[4] persist running metadata & blob usage

@@ -23,6 +23,7 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/singleflight"
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
@@ -233,6 +234,9 @@ type fileSystem struct {
 	// daemonLocker serializes mounting and reconciling one image's daemon.
 	daemonLocker kmutex.KeyedLocker
 
+	// mountGroup coalesces concurrent MountImage calls for the same image.
+	mountGroup singleflight.Group
+
 	// gcLock is held from linking a daemon's blob metas into the cache until
 	// its metadata protects them, so cache GC never evicts a blob the daemon is
 	// about to use.
@@ -307,16 +311,19 @@ func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, store
 // MountImage ensures the daemon serving the image is ready and returns its
 // mountpoint.
 //
-//	[1] serialize per-image mount/reconcile
+//	[1] coalesce concurrent mounts of the same image
+//	    mountGroup.Do(<chainID>)
+//
+//	[2] serialize per-image mount/reconcile
 //	    daemonLocker.Lock(<chainID>) (bounded by 2 * mount_timeout)
 //
-//	[2] wait for any in-flight unit transition
+//	[3] wait for any in-flight unit transition
 //	    waitForUnitToSettle ─▶ ActiveState == active ─▶ reuseDaemon ─▶ return mnt
 //
-//	[3] start a new daemon (on failure, roll back with stopDaemon under WithoutCancel)
+//	[4] start a new daemon (on failure, roll back with stopDaemon under WithoutCancel)
 //	    keychain.Synced() ─▶ ParseReference ─▶ startDaemon
 //
-//	[4] apply reloaded cgroup limits if config changed mid-start
+//	[5] apply reloaded cgroup limits if config changed mid-start
 //	    SetResources ─▶ nydusd-<chainID>.service
 func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, error) {
 	id, err := daemonIDFromChainID(image.ChainID)
@@ -324,69 +331,14 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 		return "", err
 	}
 
-	// Bound the wait and the start: containerd holds its metadata lock across
-	// Prepare and View. Two mount timeouts cover waiting for another start or
-	// release of the image plus starting this daemon.
-	ctx, cancel := context.WithTimeout(ctx, 2*f.cfg.Load().Nydusd.MountTimeout)
-	defer cancel()
-
-	if err := f.daemonLocker.Lock(ctx, string(id)); err != nil {
-		return "", fmt.Errorf("lock daemon %s: %w", id.Unit(), err)
-	}
-	defer f.daemonLocker.Unlock(string(id))
-
-	cfg := f.cfg.Load()
-	daemon := f.newDaemon(cfg, id)
-	state, err := f.waitForUnitToSettle(ctx, cfg, daemon.metadata.Unit)
-	if err != nil {
-		return "", fmt.Errorf("wait for unit %s to settle: %w", daemon.metadata.Unit, err)
-	}
-
-	if state == systemd.ActiveStateActive {
-		return f.reuseDaemon(ctx, daemon, image)
-	}
-
-	// Fail fast before credentials are known, or the daemon could never get
-	// them, and before anything of the daemon exists.
-	if !f.keychain.Synced() {
-		return "", fmt.Errorf("registry credentials are not synced yet: %w", errdefs.ErrUnavailable)
-	}
-
-	ref, err := registry.ParseReference(image.Ref)
+	mountpoint, err, _ := f.mountGroup.Do(string(id), func() (any, error) {
+		return f.mountImage(ctx, id, image)
+	})
 	if err != nil {
 		return "", err
 	}
 
-	start := time.Now()
-	metrics.DaemonStartCount.Inc()
-	if err := f.startDaemon(ctx, cfg, daemon, ref, image); err != nil {
-		metrics.DaemonStartFailureCount.Inc()
-
-		// Clean up any half-started daemon or metadata using a fresh deadline
-		// in case ctx is already canceled or timed out.
-		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*cfg.Nydusd.MountTimeout)
-		defer stopCancel()
-
-		if stopErr := f.stopDaemon(stopCtx, daemon); stopErr != nil {
-			log.G(ctx).WithError(stopErr).WithField("unit", daemon.metadata.Unit).Error("stop daemon after failed start")
-		}
-
-		return "", err
-	}
-	metrics.DaemonStartDuration.Observe(time.Since(start).Seconds())
-
-	// A reload that listed the units before this one started missed it.
-	if latestCfg := f.cfg.Load(); latestCfg != cfg {
-		resources := systemd.Resources{
-			MemoryHigh: uint64(latestCfg.Cgroup.Daemon.MemoryHigh),
-			CPUs:       latestCfg.Cgroup.Daemon.CPUs,
-		}
-		if err := f.systemd.SetResources(ctx, daemon.metadata.Unit, resources); err != nil {
-			log.G(ctx).WithError(err).WithField("unit", daemon.metadata.Unit).Warn("apply reloaded daemon limits")
-		}
-	}
-
-	return daemon.metadata.Mountpoint, nil
+	return mountpoint.(string), nil
 }
 
 // ReconcileDaemons stops every daemon whose image is no longer used, forgets
@@ -544,6 +496,73 @@ func (f *fileSystem) Run(ctx context.Context) {
 // exit.
 func (f *fileSystem) Close() {
 	f.preheater.close()
+}
+
+// mountImage starts or reuses the daemon for id under daemonLocker.
+func (f *fileSystem) mountImage(ctx context.Context, id daemonID, image *Image) (string, error) {
+	// Bound the wait and the start: containerd holds its metadata lock across
+	// Prepare and View. Two mount timeouts cover waiting for another start or
+	// release of the image plus starting this daemon.
+	ctx, cancel := context.WithTimeout(ctx, 2*f.cfg.Load().Nydusd.MountTimeout)
+	defer cancel()
+
+	if err := f.daemonLocker.Lock(ctx, string(id)); err != nil {
+		return "", fmt.Errorf("lock daemon %s: %w", id.Unit(), err)
+	}
+	defer f.daemonLocker.Unlock(string(id))
+
+	cfg := f.cfg.Load()
+	daemon := f.newDaemon(cfg, id)
+	state, err := f.waitForUnitToSettle(ctx, cfg, daemon.metadata.Unit)
+	if err != nil {
+		return "", fmt.Errorf("wait for unit %s to settle: %w", daemon.metadata.Unit, err)
+	}
+
+	if state == systemd.ActiveStateActive {
+		return f.reuseDaemon(ctx, daemon, image)
+	}
+
+	// Fail fast before credentials are known, or the daemon could never get
+	// them, and before anything of the daemon exists.
+	if !f.keychain.Synced() {
+		return "", fmt.Errorf("registry credentials are not synced yet: %w", errdefs.ErrUnavailable)
+	}
+
+	ref, err := registry.ParseReference(image.Ref)
+	if err != nil {
+		return "", err
+	}
+
+	start := time.Now()
+	metrics.DaemonStartCount.Inc()
+	if err := f.startDaemon(ctx, cfg, daemon, ref, image); err != nil {
+		metrics.DaemonStartFailureCount.Inc()
+
+		// Clean up any half-started daemon or metadata using a fresh deadline
+		// in case ctx is already canceled or timed out.
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*cfg.Nydusd.MountTimeout)
+		defer stopCancel()
+
+		if stopErr := f.stopDaemon(stopCtx, daemon); stopErr != nil {
+			log.G(ctx).WithError(stopErr).WithField("unit", daemon.metadata.Unit).Error("stop daemon after failed start")
+		}
+
+		return "", err
+	}
+	metrics.DaemonStartDuration.Observe(time.Since(start).Seconds())
+
+	// A reload that listed the units before this one started missed it.
+	if latestCfg := f.cfg.Load(); latestCfg != cfg {
+		resources := systemd.Resources{
+			MemoryHigh: uint64(latestCfg.Cgroup.Daemon.MemoryHigh),
+			CPUs:       latestCfg.Cgroup.Daemon.CPUs,
+		}
+		if err := f.systemd.SetResources(ctx, daemon.metadata.Unit, resources); err != nil {
+			log.G(ctx).WithError(err).WithField("unit", daemon.metadata.Unit).Warn("apply reloaded daemon limits")
+		}
+	}
+
+	return daemon.metadata.Mountpoint, nil
 }
 
 // probeDaemons checks the health of the daemons in use and reports those that

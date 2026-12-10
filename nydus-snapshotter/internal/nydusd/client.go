@@ -35,7 +35,10 @@ const (
 )
 
 const (
-	// metricsPath is the path that answers 200 once the daemon serves requests.
+	// healthyPath is the path answering 200 once the daemon serves requests.
+	healthyPath = "/healthy"
+
+	// metricsPath is the path serving the daemon's Prometheus metrics.
 	metricsPath = "/metrics"
 
 	// daemonPath is the path describing the daemon. It carries the API version,
@@ -83,7 +86,7 @@ type Client interface {
 	// version.
 	GetDaemon(ctx context.Context) (*Daemon, error)
 
-	// CheckHealth returns nil once the daemon answers GET /metrics with 200.
+	// CheckHealth returns nil once the daemon answers GET /healthy with 200.
 	CheckHealth(ctx context.Context) error
 
 	// GetMetrics returns the daemon's Prometheus metric families by name.
@@ -104,7 +107,7 @@ type client struct {
 
 // NewClient returns a client of the daemon API listening on socketPath.
 func NewClient(socketPath string) Client {
-	var dialer net.Dialer
+	dialer := &net.Dialer{Timeout: defaultRequestTimeout}
 	return &client{
 		http: &http.Client{
 			Timeout: defaultRequestTimeout,
@@ -135,14 +138,15 @@ func (c *client) GetDaemon(ctx context.Context) (*Daemon, error) {
 	return &daemon, nil
 }
 
-// CheckHealth returns nil once the daemon answers GET /metrics with 200.
+// CheckHealth returns nil once the daemon answers GET /healthy with 200.
 func (c *client) CheckHealth(ctx context.Context) error {
-	resp, err := c.do(ctx, http.MethodGet, metricsPath, http.NoBody)
+	resp, err := c.do(ctx, http.MethodGet, healthyPath, http.NoBody)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
+	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }
 
@@ -194,6 +198,7 @@ func (c *client) UpdateBasicAuth(ctx context.Context, auth string) error {
 	}
 	defer resp.Body.Close()
 
+	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }
 

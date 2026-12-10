@@ -502,6 +502,7 @@ async fn handle_request(
         });
     }
     let (body, content_type) = match (req.method(), req.uri().path()) {
+        (&Method::GET, "/healthy") => return Ok(response(StatusCode::OK, Vec::new())),
         (&Method::GET, "/metrics") => {
             let mut body = Vec::new();
             if let Err(err) = TextEncoder::new().encode(&metrics.registry().gather(), &mut body) {
@@ -685,6 +686,7 @@ mod tests {
         .unwrap();
 
         let test_cases = vec![
+            ("/healthy", " 200 ", ""),
             ("/metrics", " 200 ", "nydus_storage_prefetch_task_total 1"),
             (
                 "/trace",

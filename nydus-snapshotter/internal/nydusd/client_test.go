@@ -194,7 +194,12 @@ func TestClient_CheckHealth(t *testing.T) {
 		{
 			name: "daemon ready",
 			handler: func(w http.ResponseWriter, r *http.Request) {
-				_, _ = w.Write([]byte("# metrics\n"))
+				if r.Method != http.MethodGet || r.URL.Path != healthyPath {
+					w.WriteHeader(http.StatusTeapot)
+					return
+				}
+
+				w.WriteHeader(http.StatusOK)
 			},
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
