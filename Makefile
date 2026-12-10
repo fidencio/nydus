@@ -174,5 +174,5 @@ benchmark: build-ci
 
 clean:
 	$(CARGO) clean
-	rm -rf nydusify/nydusify coverage .test-tmp
+	rm -rf nydusify/nydusify nydus-snapshotter/bin coverage .test-tmp
 .PHONY: clean

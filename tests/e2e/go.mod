@@ -1,6 +1,6 @@
 module github.com/dragonflyoss/nydus/tests/e2e
 
-go 1.25.5
+go 1.25.0
 
 require (
 	github.com/containerd/containerd/api v1.8.0

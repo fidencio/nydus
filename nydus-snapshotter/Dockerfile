@@ -109,4 +109,5 @@ COPY --from=verify /usr/local/bin/nydus /usr/local/bin/nydus-snapshotter /usr/lo
 COPY nydus-snapshotter/deploy/systemd/ /etc/systemd/system/
 COPY nydus-snapshotter/deploy/nydus-snapshotter/ /etc/nydus-snapshotter/
 
-ENTRYPOINT ["/usr/local/bin/nydus-snapshotter", "install"]
+ENTRYPOINT ["/usr/local/bin/nydus-snapshotter"]
+CMD ["install"]
