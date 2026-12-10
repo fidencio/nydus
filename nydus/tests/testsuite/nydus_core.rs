@@ -15,9 +15,7 @@ use crc32c::crc32c_append;
 use nydus::build::{build_image, build_image_from_tar_layer, BuildImageOptions, Image};
 use nydus_config::Config;
 use nydus_core::build::blob_chunk::{BlobLayout, BlobWriter};
-use nydus_core::build::bootstrap::{
-    render_bootstrap, render_flattened_bootstrap, FLATTENED_BLOB_ALIGNMENT,
-};
+use nydus_core::build::bootstrap::{BootstrapBuilder, FLATTENED_BLOB_ALIGNMENT};
 use nydus_core::build::inode::{build_tree, resolve_chunk_addrs, set_root_prefetch_blobs_xattr};
 use nydus_core::ErofsReader;
 use nydus_core::{
@@ -198,8 +196,10 @@ fn build_test_image_full(
     let blocks = writer.total_block_count();
     set_root_prefetch_blobs_xattr(&mut inodes[0], &[1]).unwrap();
     let embedded_device_slots = [ErofsDeviceSlot::with_blob_id(blocks, &data_blob_id).unwrap()];
-    let embedded_bootstrap_bytes =
-        render_bootstrap(&mut inodes, 0, &embedded_device_slots, &[0u8; 16]).unwrap();
+    let embedded_bootstrap_bytes = BootstrapBuilder::new(&mut inodes)
+        .device_slots(&embedded_device_slots)
+        .build()
+        .unwrap();
     assert_eq!(
         embedded_bootstrap_bytes.len() % EROFS_BLOCK_SIZE as usize,
         0
@@ -214,9 +214,16 @@ fn build_test_image_full(
 
     let device_slots = [ErofsDeviceSlot::with_blob_id(blocks, &full_blob_digest).unwrap()];
     let bootstrap_bytes = if flattened {
-        render_flattened_bootstrap(&mut inodes, 0, &device_slots, &[0u8; 16]).unwrap()
+        BootstrapBuilder::new(&mut inodes)
+            .device_slots(&device_slots)
+            .flattened()
+            .build()
+            .unwrap()
     } else {
-        render_bootstrap(&mut inodes, 0, &device_slots, &[0u8; 16]).unwrap()
+        BootstrapBuilder::new(&mut inodes)
+            .device_slots(&device_slots)
+            .build()
+            .unwrap()
     };
     let bootstrap = root.join("bootstrap");
     fs::write(&bootstrap, &bootstrap_bytes).unwrap();
@@ -634,7 +641,11 @@ fn flattened_bootstrap_records_mapped_device_slots() {
         ErofsDeviceSlot::with_blob_id(writer.total_block_count(), &second_blob_id).unwrap(),
     ];
     set_root_prefetch_blobs_xattr(&mut inodes[0], &[1, 2]).unwrap();
-    let flattened = render_flattened_bootstrap(&mut inodes, 0, &device_slots, &[0u8; 16]).unwrap();
+    let flattened = BootstrapBuilder::new(&mut inodes)
+        .device_slots(&device_slots)
+        .flattened()
+        .build()
+        .unwrap();
     assert_eq!(flattened.len() % EROFS_BLOCK_SIZE as usize, 0);
 
     let sb_offset = nydus_format::erofs::EROFS_SUPER_OFFSET as usize;
@@ -879,6 +890,26 @@ fn fetch_ranges_and_probe_ranges_reject_an_overflowing_range() {
         node.probe_ranges(1, u64::MAX),
         Err(Error::Overflow(_))
     ));
+}
+
+#[test]
+fn fetch_ranges_reads_an_unaligned_subrange_of_a_chunk() {
+    let dir = tempdir().unwrap();
+    let (core, data) = build_sparse_core(dir.path());
+    let node = core.fs.open("sparse").unwrap();
+    let offset = EROFS_BLOCK_SIZE as u64 + 17;
+    let mut actual = [0; 512];
+    let len = actual.len() as u64;
+
+    assert!(node.probe_ranges(offset, len).unwrap().is_empty());
+    let ranges = node.fetch_ranges(offset, len).unwrap();
+    let [extent] = ranges.as_slice() else {
+        panic!("expected one extent, got {ranges:?}");
+    };
+    assert_eq!((extent.source_offset, extent.len), (offset, len));
+    assert_eq!(node.probe_ranges(offset, len).unwrap(), ranges);
+    pread_exact(extent.fd, &mut actual, extent.offset).unwrap();
+    assert_eq!(actual, data[17..17 + actual.len()]);
 }
 
 #[test]

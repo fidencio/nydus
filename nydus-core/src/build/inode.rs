@@ -6,13 +6,14 @@ use nydus_format::erofs::{
     ErofsInodeExtended, XattrEntry, EROFS_BLKSZBITS, EROFS_BLOCK_SIZE, EROFS_CHUNK_INDEX_SIZE,
     EROFS_FT_DIR, EROFS_INODE_CHUNK_BASED, EROFS_INODE_COMPACT_SIZE, EROFS_INODE_COMPRESSED_FULL,
     EROFS_INODE_EXTENDED_SIZE, EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN,
-    EROFS_XATTR_ENTRY_HEADER_SIZE, EROFS_XATTR_IBODY_HEADER_SIZE, EROFS_XATTR_INDEX_TRUSTED,
-    NYDUS_XATTR_SUFFIX_NO_XATTR, NYDUS_XATTR_SUFFIX_PREFETCH_BLOBS,
+    EROFS_XATTR_ENTRY_HEADER_SIZE, EROFS_XATTR_IBODY_HEADER_SIZE, NYDUS_XATTR_NO_XATTR,
+    NYDUS_XATTR_PREFETCH_BLOBS,
 };
 use nydus_format::utils::align_up_usize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::mem;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,33 @@ pub struct InodeInfo {
     pub xattrs: Vec<XattrEntry>,
 }
 
+/// Directory-specific fields boxed inside [`InodeData::Directory`] so
+/// non-directory inodes (the vast majority of entries in a container image)
+/// do not pay for directory layout state.
+#[derive(Default)]
+pub struct DirectoryData {
+    /// List of child entries (name, file type, inode index in the inodes vector).
+    pub children: Vec<ChildRef>,
+
+    /// Starting block address of the block-backed directory data (set
+    /// during layout; 0 when everything is inline).
+    pub startblk: u64,
+
+    /// Size of the block-backed directory data in bytes (set during
+    /// layout).
+    pub data_size: usize,
+
+    /// NID of the parent directory (set during layout, 0 for root).
+    pub parent_nid: u64,
+
+    /// Bytes of dirent data packed behind the inode; 0 when the
+    /// directory is laid out FLAT_PLAIN (decided before allocation).
+    pub inline_len: usize,
+
+    /// The packed tail itself (set during layout, `inline_len` bytes).
+    pub inline_tail: Vec<u8>,
+}
+
 /// File-type-specific data for an inode.
 pub enum InodeData {
     /// Regular file: chunk indexes for chunk-based layout.
@@ -89,28 +117,7 @@ pub enum InodeData {
     /// in the inode's block, so looking a name up in a small directory costs
     /// one metadata block instead of two; only the full blocks before it get
     /// data blocks of their own.
-    Directory {
-        // List of child entries (name, file type, inode index in the inodes vector).
-        children: Vec<ChildRef>,
-
-        /// Starting block address of the block-backed directory data (set
-        /// during layout; 0 when everything is inline).
-        startblk: u64,
-
-        /// Size of the block-backed directory data in bytes (set during
-        /// layout).
-        data_size: usize,
-
-        /// NID of the parent directory (set during layout, 0 for root).
-        parent_nid: u64,
-
-        /// Bytes of dirent data packed behind the inode; 0 when the
-        /// directory is laid out FLAT_PLAIN (decided before allocation).
-        inline_len: usize,
-
-        /// The packed tail itself (set during layout, `inline_len` bytes).
-        inline_tail: Vec<u8>,
-    },
+    Directory(Box<DirectoryData>),
 
     /// Symbolic link: target path.
     ///
@@ -133,13 +140,18 @@ pub enum InodeData {
 /// bootstrap.
 pub fn resolve_z_files(inodes: &mut [InodeInfo]) -> Result<()> {
     for inode in inodes.iter_mut() {
-        if let InodeData::ZPending(zfile) = &inode.data {
-            let meta = zfile.resolve()?;
-            inode.data = InodeData::ZFile {
-                tail: meta.tail,
-                compressed_blocks: meta.compressed_blocks,
-            };
-        }
+        // Take the data out so the last handle can move its tail instead of
+        // cloning it; every other variant goes straight back.
+        inode.data = match mem::replace(&mut inode.data, InodeData::FifoOrSocket) {
+            InodeData::ZPending(zfile) => {
+                let meta = zfile.into_meta()?;
+                InodeData::ZFile {
+                    tail: meta.tail,
+                    compressed_blocks: meta.compressed_blocks,
+                }
+            }
+            data => data,
+        };
     }
     Ok(())
 }
@@ -257,7 +269,7 @@ pub(crate) fn erofs_inode_size(inode: &InodeInfo) -> usize {
             align_up_usize(inode_isize + xattr_isize, 8).expect("alignment overflowed") + tail.len()
         }
         InodeData::ZPending(_) => unreachable!("z_erofs files are resolved before layout"),
-        InodeData::Directory { inline_len, .. } => inode_isize + xattr_isize + inline_len,
+        InodeData::Directory(dir) => inode_isize + xattr_isize + dir.inline_len,
         InodeData::Symlink { target, .. } => {
             if symlink_is_inline(inode) {
                 inode_isize + xattr_isize + target.len()
@@ -298,10 +310,10 @@ pub(crate) fn symlink_is_inline(inode: &InodeInfo) -> bool {
 /// the header and xattrs. A directory whose data ends exactly on a block
 /// boundary has no partial block to pack and stays FLAT_PLAIN.
 pub(crate) fn directory_inline_len(inode: &InodeInfo) -> usize {
-    let InodeData::Directory { ref children, .. } = inode.data else {
+    let InodeData::Directory(ref dir) = inode.data else {
         return 0;
     };
-    let size = directory_size(children.iter().map(|child| child.name.as_slice()));
+    let size = directory_size(dir.children.iter().map(|child| child.name.as_slice()));
     let tail = size % EROFS_BLOCK_SIZE as usize;
     let header = if inode.is_extended {
         EROFS_INODE_EXTENDED_SIZE
@@ -319,13 +331,13 @@ pub(crate) fn directory_inline_len(inode: &InodeInfo) -> usize {
 /// inside the inode's metadata block.
 pub(crate) fn has_inline_data(inode: &InodeInfo) -> bool {
     match inode.data {
-        InodeData::Directory { inline_len, .. } => inline_len > 0,
+        InodeData::Directory(ref dir) => dir.inline_len > 0,
         InodeData::Symlink { .. } => symlink_is_inline(inode),
         _ => false,
     }
 }
 
-/// Set the root directory's trusted.nydus.prefetch_blobs xattr to a comma-separated list of
+/// Set the root directory's trusted.nydus.prefetch.blobs xattr to a comma-separated list of
 /// unique non-zero blob indexes.
 pub fn set_root_prefetch_blobs_xattr(inode: &mut InodeInfo, blob_indexes: &[u16]) -> Result<()> {
     let mut prefetch_blob_indexes = Vec::new();
@@ -354,11 +366,9 @@ pub fn set_root_prefetch_blobs_xattr(inode: &mut InodeInfo, blob_indexes: &[u16]
         .xattrs
         .retain(|entry| !entry.is_nydus_prefetch_blobs());
 
-    inode.xattrs.push(XattrEntry {
-        name_index: EROFS_XATTR_INDEX_TRUSTED,
-        suffix: NYDUS_XATTR_SUFFIX_PREFETCH_BLOBS.to_vec(),
-        value: value.into_bytes(),
-    });
+    inode
+        .xattrs
+        .push(XattrEntry::new_nydus(NYDUS_XATTR_PREFETCH_BLOBS, value));
 
     Ok(())
 }
@@ -366,11 +376,8 @@ pub fn set_root_prefetch_blobs_xattr(inode: &mut InodeInfo, blob_indexes: &[u16]
 fn set_root_no_xattr_marker(root: &mut InodeInfo, no_xattr: bool) {
     root.xattrs.retain(|entry| !entry.is_nydus_no_xattr());
     if no_xattr {
-        root.xattrs.push(XattrEntry {
-            name_index: EROFS_XATTR_INDEX_TRUSTED,
-            suffix: NYDUS_XATTR_SUFFIX_NO_XATTR.to_vec(),
-            value: b"1".to_vec(),
-        });
+        root.xattrs
+            .push(XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1"));
     }
     root.xattrs.sort_by(|left, right| {
         (left.name_index, &left.suffix).cmp(&(right.name_index, &right.suffix))
@@ -533,12 +540,12 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
 
     if !*has_visible_xattrs {
         *has_visible_xattrs = if inode_index == 0 {
-            attrs.xattrs.iter().any(|entry| {
-                !(entry.name_index == EROFS_XATTR_INDEX_TRUSTED
-                    && entry.suffix.starts_with(b"nydus."))
-            })
+            attrs.xattrs.iter().any(|entry| !entry.is_nydus())
         } else {
-            !attrs.xattrs.is_empty()
+            attrs
+                .xattrs
+                .iter()
+                .any(|entry| !entry.is_nydus_dir_implicit())
         };
     }
 
@@ -557,14 +564,7 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
             nid: 0,
             meta_offset: 0,
             is_extended: false,
-            data: InodeData::Directory {
-                children: Vec::new(),
-                startblk: 0,
-                data_size: 0,
-                parent_nid: 0,
-                inline_len: 0,
-                inline_tail: Vec::new(),
-            },
+            data: InodeData::Directory(Box::default()),
             xattrs: attrs.xattrs,
         });
 
@@ -598,12 +598,8 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
         inodes[inode_index].nlink = nlink;
         inodes[inode_index].is_extended =
             ErofsInodeExtended::is_needed(0, attrs.uid, attrs.gid, nlink as u64);
-        if let InodeData::Directory {
-            children: ref mut dir_children,
-            ..
-        } = inodes[inode_index].data
-        {
-            *dir_children = child_entries;
+        if let InodeData::Directory(ref mut dir) = inodes[inode_index].data {
+            dir.children = child_entries;
         }
     } else {
         let data = node.leaf_data(ctx)?;
@@ -613,7 +609,7 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
             }
             InodeData::Symlink { target, .. } => target.len() as u64,
             InodeData::Device { .. } | InodeData::FifoOrSocket => 0,
-            InodeData::Directory { .. } => {
+            InodeData::Directory(_) => {
                 unreachable!("leaf_data is only called for non-directories")
             }
         };
@@ -748,12 +744,9 @@ impl<'a, W: Write> TreeNode<FsBuildContext<'a, W>> for FsTreeNode {
     }
 }
 
-/// Serialize an inode (header, xattrs, chunk indexes and inline tail) to bytes.
-pub(crate) fn serialize_inode(inode: &InodeInfo, epoch: u64) -> Result<Vec<u8>> {
-    serialize_inode_remapped(inode, epoch, None)
-}
-
-pub(crate) fn serialize_inode_remapped(
+/// Serializes an inode (header, xattrs, chunk indexes, and inline tail) to
+/// bytes, optionally remapping chunk device IDs through `device_ids`.
+pub(crate) fn serialize_inode(
     inode: &InodeInfo,
     epoch: u64,
     device_ids: Option<&[u16]>,
@@ -895,12 +888,13 @@ pub(crate) fn serialize_inode_remapped(
             let tail_offset = align_up_usize(base + xattr_size, 8).expect("alignment overflowed");
             buf[tail_offset..tail_offset + tail.len()].copy_from_slice(tail);
         }
-        InodeData::Directory {
-            startblk,
-            inline_len,
-            inline_tail,
-            ..
-        } => {
+        InodeData::Directory(dir) => {
+            let DirectoryData {
+                startblk,
+                inline_len,
+                inline_tail,
+                ..
+            } = &**dir;
             let inline = *inline_len > 0;
             debug_assert_eq!(inline_tail.len(), *inline_len);
             let datalayout = if inline {
@@ -1215,7 +1209,7 @@ fn read_xattrs_from_path(path: &Path) -> Result<Vec<XattrEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nydus_format::erofs::{ErofsInode, EROFS_XATTR_INDEX_USER};
+    use nydus_format::erofs::{ErofsInode, EROFS_XATTR_INDEX_TRUSTED, EROFS_XATTR_INDEX_USER};
 
     fn root_inode_with_xattrs(xattrs: Vec<XattrEntry>) -> InodeInfo {
         InodeInfo {
@@ -1230,14 +1224,7 @@ mod tests {
             nid: 0,
             meta_offset: 0,
             is_extended: false,
-            data: InodeData::Directory {
-                children: Vec::new(),
-                startblk: 0,
-                data_size: 0,
-                parent_nid: 0,
-                inline_len: 0,
-                inline_tail: Vec::new(),
-            },
+            data: InodeData::Directory(Box::default()),
             xattrs,
         }
     }
@@ -1283,11 +1270,7 @@ mod tests {
     #[test]
     fn set_root_prefetch_blobs_xattr_replaces_and_deduplicates_value() {
         let mut inode = root_inode_with_xattrs(vec![
-            XattrEntry {
-                name_index: EROFS_XATTR_INDEX_TRUSTED,
-                suffix: NYDUS_XATTR_SUFFIX_PREFETCH_BLOBS.to_vec(),
-                value: b"old".to_vec(),
-            },
+            XattrEntry::new_nydus(NYDUS_XATTR_PREFETCH_BLOBS, b"old"),
             XattrEntry {
                 name_index: EROFS_XATTR_INDEX_USER,
                 suffix: b"keep".to_vec(),
@@ -1324,7 +1307,7 @@ mod tests {
             let markers: Vec<_> = root
                 .xattrs
                 .iter()
-                .filter(|entry| entry.suffix == NYDUS_XATTR_SUFFIX_NO_XATTR)
+                .filter(|entry| entry.is_nydus_no_xattr())
                 .collect();
             assert_eq!(markers.len(), usize::from(enabled));
             assert!(markers.iter().all(|entry| entry.value == b"1"));
@@ -1333,9 +1316,10 @@ mod tests {
                     && entry.suffix == b"visible"
                     && entry.value.is_empty()
             }));
-            assert!(root.xattrs.iter().any(|entry| {
-                entry.suffix == NYDUS_XATTR_SUFFIX_PREFETCH_BLOBS && entry.value == b"1"
-            }));
+            assert!(root
+                .xattrs
+                .iter()
+                .any(|entry| entry.is_nydus_prefetch_blobs() && entry.value == b"1"));
         }
     }
 
@@ -1384,39 +1368,52 @@ mod tests {
 
     #[test]
     fn no_xattr_is_tracked_during_flattening_and_preserved_by_rendering() {
-        use crate::build::bootstrap::{render_bootstrap, render_flattened_bootstrap};
+        use crate::build::bootstrap::BootstrapBuilder;
         use crate::ErofsReader;
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("bootstrap");
-        for (at_root, name_index, suffix, visible) in [
+        for (at_root, entry, visible) in [
             (
                 true,
-                EROFS_XATTR_INDEX_TRUSTED,
-                b"nydus.prefetch.blobs".as_slice(),
+                XattrEntry::new_nydus(NYDUS_XATTR_PREFETCH_BLOBS, Vec::new()),
                 false,
             ),
-            (true, EROFS_XATTR_INDEX_USER, b"visible".as_slice(), true),
-            (true, EROFS_XATTR_INDEX_TRUSTED, b"visible".as_slice(), true),
-            (false, EROFS_XATTR_INDEX_USER, b"visible".as_slice(), true),
+            (
+                true,
+                XattrEntry {
+                    name_index: EROFS_XATTR_INDEX_USER,
+                    suffix: b"visible".to_vec(),
+                    value: Vec::new(),
+                },
+                true,
+            ),
+            (
+                true,
+                XattrEntry {
+                    name_index: EROFS_XATTR_INDEX_TRUSTED,
+                    suffix: b"visible".to_vec(),
+                    value: Vec::new(),
+                },
+                true,
+            ),
             (
                 false,
-                EROFS_XATTR_INDEX_TRUSTED,
-                NYDUS_XATTR_SUFFIX_NO_XATTR,
+                XattrEntry {
+                    name_index: EROFS_XATTR_INDEX_USER,
+                    suffix: b"visible".to_vec(),
+                    value: Vec::new(),
+                },
+                true,
+            ),
+            (
+                false,
+                XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, Vec::new()),
                 true,
             ),
         ] {
-            let entry = XattrEntry {
-                name_index,
-                suffix: suffix.to_vec(),
-                value: Vec::new(),
-            };
             let mut root = XattrTestNode {
-                xattrs: vec![XattrEntry {
-                    name_index: EROFS_XATTR_INDEX_TRUSTED,
-                    suffix: NYDUS_XATTR_SUFFIX_NO_XATTR.to_vec(),
-                    value: b"stale".to_vec(),
-                }],
+                xattrs: vec![XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"stale")],
                 children: Some(vec![(
                     b"child".to_vec(),
                     XattrTestNode {
@@ -1439,9 +1436,10 @@ mod tests {
             let mut inodes = flatten_tree(root, &mut visited).unwrap();
             assert_eq!(visited, 2);
             assert_eq!(
-                inodes[0].xattrs.iter().any(|entry| {
-                    entry.suffix == NYDUS_XATTR_SUFFIX_NO_XATTR && entry.value == b"1"
-                }),
+                inodes[0]
+                    .xattrs
+                    .iter()
+                    .any(|entry| entry.is_nydus_no_xattr() && entry.value == b"1"),
                 !visible,
             );
             assert!(inodes[usize::from(!at_root)].xattrs.contains(&entry));
@@ -1451,9 +1449,12 @@ mod tests {
                     set_root_prefetch_blobs_xattr(&mut inodes[0], &[1]).unwrap();
                 }
                 let bytes = if flattened {
-                    render_flattened_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap()
+                    BootstrapBuilder::new(&mut inodes)
+                        .flattened()
+                        .build()
+                        .unwrap()
                 } else {
-                    render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap()
+                    BootstrapBuilder::new(&mut inodes).build().unwrap()
                 };
                 fs::write(&path, bytes).unwrap();
                 let reader = ErofsReader::open_metadata_only(&path).unwrap();
@@ -1504,9 +1505,10 @@ mod tests {
                 assert_eq!(visited, if child_count == 0 { 1 } else { 2 });
                 assert_eq!(inodes.len(), visited);
                 assert_eq!(
-                    inodes[0].xattrs.iter().any(|entry| {
-                        entry.suffix == NYDUS_XATTR_SUFFIX_NO_XATTR && entry.value == b"1"
-                    }),
+                    inodes[0]
+                        .xattrs
+                        .iter()
+                        .any(|entry| entry.is_nydus_no_xattr() && entry.value == b"1"),
                     child_count == 0 || !with_xattr,
                 );
             }
@@ -1518,13 +1520,13 @@ mod tests {
         let mut inode = root_inode_with_xattrs(Vec::new());
         inode.mtime = 100;
         for epoch in [0, 99, 101] {
-            assert!(serialize_inode(&inode, epoch).is_err());
+            assert!(serialize_inode(&inode, epoch, None).is_err());
         }
-        assert!(serialize_inode(&inode, 100).is_ok());
+        assert!(serialize_inode(&inode, 100, None).is_ok());
         inode.mtime_nsec = 1;
-        assert!(serialize_inode(&inode, 100).is_err());
+        assert!(serialize_inode(&inode, 100, None).is_err());
         inode.is_extended = true;
-        let bytes = serialize_inode(&inode, 0).unwrap();
+        let bytes = serialize_inode(&inode, 0, None).unwrap();
         let parsed = ErofsInode::from_bytes(&bytes).unwrap();
         assert_eq!(parsed.mtime(0), 100);
         assert_eq!(parsed.mtime_nsec(0), 1);
@@ -1536,15 +1538,11 @@ mod tests {
         for is_extended in [false, true] {
             inode.is_extended = is_extended;
             for address in [u32::MAX as u64, 1u64 << 32] {
-                inode.data = InodeData::Directory {
-                    children: Vec::new(),
+                inode.data = InodeData::Directory(Box::new(DirectoryData {
                     startblk: address,
-                    data_size: 0,
-                    inline_len: 0,
-                    inline_tail: Vec::new(),
-                    parent_nid: 0,
-                };
-                let encoded = serialize_inode(&inode, 0);
+                    ..DirectoryData::default()
+                }));
+                let encoded = serialize_inode(&inode, 0, None);
                 if address <= u32::MAX as u64 {
                     let bytes = encoded.unwrap();
                     let parsed = ErofsInode::from_bytes(&bytes).unwrap();
@@ -1558,7 +1556,7 @@ mod tests {
                     startblk: address,
                 };
                 assert_eq!(
-                    serialize_inode(&inode, 0).is_ok(),
+                    serialize_inode(&inode, 0, None).is_ok(),
                     address <= u32::MAX as u64
                 );
             }
@@ -1584,7 +1582,7 @@ mod tests {
             value: b"value".to_vec(),
         }]);
 
-        let bytes = serialize_inode(&inode, 0).unwrap();
+        let bytes = serialize_inode(&inode, 0, None).unwrap();
         let parsed = ErofsInode::from_bytes(&bytes).unwrap();
         let entry_offset = parsed.header_size() + EROFS_XATTR_IBODY_HEADER_SIZE;
 
@@ -1611,7 +1609,7 @@ mod tests {
             value: vec![0; value_len],
         };
         let icount = |xattrs: Vec<XattrEntry>| {
-            serialize_inode(&root_inode_with_xattrs(xattrs), 0)
+            serialize_inode(&root_inode_with_xattrs(xattrs), 0, None)
                 .map(|bytes| ErofsInode::from_bytes(&bytes).unwrap().xattr_icount())
         };
 

@@ -12,7 +12,7 @@
 use crate::erofs::EROFS_BLOCK_SIZE;
 use crate::error::{Error, Result};
 use crate::utils::align_up_u64;
-use std::io::{self, Read, Write};
+use std::io::Write;
 
 pub mod compressor;
 pub mod digester;
@@ -48,70 +48,133 @@ pub use metadata::{
 /// footer           the sealed NDFOOTER block, 4 KiB at the tail
 /// ```
 ///
-/// `bootstrap` of `None` yields the ondemand layout without a bootstrap
-/// region. `blob_metadata` of `None` yields the raw device layout of native
-/// `erofs-*` layers, with no blob meta region, the footer's RAW_DEVICE
-/// flag set, and a bootstrap required.
+/// `bootstrap` is the region as stored, the zstd frame of the bootstrap;
+/// `None` yields the ondemand layout without a bootstrap region.
+/// `blob_metadata` of `None` yields the raw device layout of native
+/// `erofs-*` layers, with no blob meta region, the footer's RAW_DEVICE flag
+/// set, and a bootstrap required.
 pub fn finish_full_blob(
     writer: &mut dyn Write,
     compressed_data_size: u64,
     bootstrap: Option<&[u8]>,
     blob_metadata: Option<&BlobMetadata>,
 ) -> Result<BlobFooter> {
-    let compressed_bootstrap = bootstrap
-        .map(|bootstrap| zstd::stream::encode_all(bootstrap, zstd::DEFAULT_COMPRESSION_LEVEL))
-        .transpose()?;
+    let mut bootstrap_writer = BootstrapWriter::new(writer, compressed_data_size)?;
+    bootstrap_writer.write_all(bootstrap.unwrap_or_default())?;
+    bootstrap_writer.finish(blob_metadata)
+}
 
-    let bootstrap_offset = align_up_u64(compressed_data_size, EROFS_BLOCK_SIZE as u64)
-        .ok_or_else(|| Error::Overflow("bootstrap offset overflow".to_string()))?;
-    let (bootstrap_size, bootstrap_crc32) = match &compressed_bootstrap {
-        None => (0, 0),
-        Some(compressed_bootstrap) => {
-            let bootstrap_size =
-                align_up_u64(compressed_bootstrap.len() as u64, EROFS_BLOCK_SIZE as u64)
-                    .ok_or_else(|| Error::Overflow("bootstrap region overflow".to_string()))?;
-            let padding = (bootstrap_size - compressed_bootstrap.len() as u64) as usize;
-            let bootstrap_crc32 = crc32c::crc32c_append(
-                crc32c::crc32c(compressed_bootstrap),
-                &[0u8; EROFS_BLOCK_SIZE as usize][..padding],
-            );
-            (bootstrap_size, bootstrap_crc32)
-        }
-    };
+/// Streams the bootstrap region of [`finish_full_blob`] into `writer`,
+/// tracking its size and CRC32C for the footer, so the zstd frame never
+/// needs to be buffered in memory. Writing nothing yields the ondemand
+/// layout without a bootstrap region.
+pub struct BootstrapWriter<W> {
+    /// The blob being finished.
+    writer: W,
 
-    io::copy(
-        &mut io::repeat(0).take(bootstrap_offset - compressed_data_size),
-        writer,
-    )?;
-    if let Some(compressed_bootstrap) = &compressed_bootstrap {
-        writer.write_all(compressed_bootstrap)?;
-        io::copy(
-            &mut io::repeat(0).take(bootstrap_size - compressed_bootstrap.len() as u64),
+    /// The size of the data region at the start of the blob.
+    compressed_data_size: u64,
+
+    /// The 4 KiB aligned offset of the bootstrap region.
+    bootstrap_offset: u64,
+
+    /// The bytes of the zstd frame written so far.
+    bootstrap_compressed_size: u64,
+
+    /// The crc32c of the bytes written so far.
+    bootstrap_crc32: u32,
+}
+
+/// Implements the bootstrap writer.
+impl<W: Write> BootstrapWriter<W> {
+    /// Pads the `compressed_data_size` bytes already in `writer` up to the
+    /// bootstrap offset.
+    pub fn new(mut writer: W, compressed_data_size: u64) -> Result<Self> {
+        let bootstrap_offset = align_up_u64(compressed_data_size, EROFS_BLOCK_SIZE as u64)
+            .ok_or_else(|| Error::Overflow("bootstrap offset overflow".to_string()))?;
+        let zeros = [0u8; EROFS_BLOCK_SIZE as usize];
+        writer.write_all(&zeros[..(bootstrap_offset - compressed_data_size) as usize])?;
+        Ok(Self {
             writer,
+            compressed_data_size,
+            bootstrap_offset,
+            bootstrap_compressed_size: 0,
+            bootstrap_crc32: 0,
+        })
+    }
+
+    /// Pads the bootstrap, appends the blob meta and the footer.
+    pub fn finish(mut self, blob_metadata: Option<&BlobMetadata>) -> Result<BlobFooter> {
+        let compressed_size = self.bootstrap_compressed_size;
+        let bootstrap_size = align_up_u64(compressed_size, EROFS_BLOCK_SIZE as u64)
+            .ok_or_else(|| Error::Overflow("bootstrap region overflow".to_string()))?;
+        let zeros = [0u8; EROFS_BLOCK_SIZE as usize];
+        let padding = &zeros[..(bootstrap_size - compressed_size) as usize];
+        self.writer.write_all(padding)?;
+        let bootstrap_crc32 = crc32c::crc32c_append(self.bootstrap_crc32, padding);
+
+        if let Some(blob_metadata) = blob_metadata {
+            blob_metadata.write_to(&mut self.writer)?;
+        }
+
+        let blob_metadata_offset = self
+            .bootstrap_offset
+            .checked_add(bootstrap_size)
+            .ok_or_else(|| Error::Overflow("blob meta offset overflow".to_string()))?;
+
+        let footer = BlobFooter::new(
+            0,
+            self.compressed_data_size,
+            self.bootstrap_offset,
+            bootstrap_size,
+            bootstrap_crc32,
+            blob_metadata_offset,
+            blob_metadata.map_or(0, BlobMetadata::size),
+            (compressed_size > 0).then_some(compressed_size),
         )?;
+
+        footer.write_to(&mut self.writer)?;
+        Ok(footer)
+    }
+}
+
+/// Implements [Write] by passing the bytes through to the blob.
+impl<W: Write> Write for BootstrapWriter<W> {
+    /// Writes the next bytes of the zstd frame, checksumming what was written.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.writer.write(buf)?;
+        self.bootstrap_crc32 = crc32c::crc32c_append(self.bootstrap_crc32, &buf[..n]);
+        self.bootstrap_compressed_size += n as u64;
+        Ok(n)
     }
 
-    if let Some(blob_metadata) = blob_metadata {
-        blob_metadata.write_to(writer)?;
+    /// Flushes the blob.
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
     }
+}
 
-    let blob_metadata_offset = bootstrap_offset
-        .checked_add(bootstrap_size)
-        .ok_or_else(|| Error::Overflow("blob meta offset overflow".to_string()))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let footer = BlobFooter::new(
-        0,
-        compressed_data_size,
-        bootstrap_offset,
-        bootstrap_size,
-        bootstrap_crc32,
-        blob_metadata_offset,
-        blob_metadata.map_or(0, BlobMetadata::size),
-        compressed_bootstrap
-            .as_ref()
-            .map(|compressed_bootstrap| compressed_bootstrap.len() as u64),
-    )?;
+    #[test]
+    fn bootstrap_writer_streams_bootstrap() {
+        let bootstrap: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+        let mut blob = vec![0xa5; 5000];
+        let mut bootstrap_writer = BootstrapWriter::new(&mut blob, 5000).unwrap();
+        for chunk in bootstrap.chunks(1000) {
+            bootstrap_writer.write_all(chunk).unwrap();
+        }
+        let footer = bootstrap_writer.finish(None).unwrap();
 
-    footer.write_to(writer)?;
-    Ok(footer)
+        assert_eq!(footer.bootstrap_offset(), 8192);
+        assert_eq!(footer.bootstrap_size(), 12288);
+        assert_eq!(footer.bootstrap_compressed_size(), Some(10_000));
+        assert_eq!(&blob[8192..18192], &bootstrap[..]);
+        assert_eq!(
+            footer.bootstrap_crc32(),
+            crc32c::crc32c(&blob[8192..8192 + 12288])
+        );
+    }
 }

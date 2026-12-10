@@ -16,7 +16,7 @@ use crate::build::blob_chunk::{
     is_zero, validate_chunk_group_min_size, validate_chunk_size, BlobLayout, BlobWriter,
     DEFAULT_CHUNK_GROUP_MIN_SIZE,
 };
-use crate::build::bootstrap::render_bootstrap_remapped;
+use crate::build::bootstrap::BootstrapBuilder;
 use crate::build::inode::{
     flatten_tree, ChildRef, InodeData, InodeInfo, NamedChildren, NodeAttrs, TreeNode,
 };
@@ -252,7 +252,6 @@ pub struct IncrementalWriter {
     digester: Option<BlobMetadataDigester>,
     prune: bool,
     epoch: u64,
-    uuid: [u8; 16],
 }
 
 /// A resolved regular file in an [`IncrementalWriter`].
@@ -334,14 +333,7 @@ impl IncrementalWriter {
             nid: 0,
             meta_offset: 0,
             is_extended: false,
-            data: InodeData::Directory {
-                children: Vec::new(),
-                startblk: 0,
-                data_size: 0,
-                parent_nid: 0,
-                inline_len: 0,
-                inline_tail: Vec::new(),
-            },
+            data: InodeData::Directory(Box::default()),
             xattrs: Vec::new(),
         };
         let mut path_index = HashMap::new();
@@ -366,7 +358,6 @@ impl IncrementalWriter {
             digester: options.digester,
             prune: options.prune,
             epoch: 0,
-            uuid: [0; 16],
         })
     }
 
@@ -404,7 +395,6 @@ impl IncrementalWriter {
     ) -> Result<Self> {
         let sb = reader.superblock();
         let epoch = sb.epoch();
-        let uuid = sb.uuid;
         let parent_blob_infos = reader
             .blob_infos()
             .context("failed to read parent blob table")?;
@@ -452,7 +442,6 @@ impl IncrementalWriter {
             digester: options.digester,
             prune: options.prune,
             epoch,
-            uuid,
         })
     }
 
@@ -501,7 +490,7 @@ impl IncrementalWriter {
                 parent_key.display()
             ))
         })?;
-        if !matches!(self.inodes[parent_index].data, InodeData::Directory { .. }) {
+        if !matches!(self.inodes[parent_index].data, InodeData::Directory(_)) {
             return Err(Error::InvalidParameter(format!(
                 "parent path is not a directory: {}",
                 parent_key.display()
@@ -543,10 +532,10 @@ impl IncrementalWriter {
             .expect("non-empty normalized path")
             .as_bytes()
             .to_vec();
-        let InodeData::Directory { children, .. } = &mut self.inodes[parent_index].data else {
+        let InodeData::Directory(dir) = &mut self.inodes[parent_index].data else {
             unreachable!();
         };
-        children.push(ChildRef {
+        dir.children.push(ChildRef {
             name,
             file_type: EROFS_FT_REG_FILE,
             inode_index,
@@ -1027,13 +1016,11 @@ impl IncrementalWriter {
         };
 
         self.sort_directory_children();
-        render_bootstrap_remapped(
-            &mut self.inodes,
-            self.epoch,
-            &self.device_slots,
-            &self.uuid,
-            device_ids.as_deref(),
-        )
+        BootstrapBuilder::new(&mut self.inodes)
+            .epoch(self.epoch)
+            .device_slots(&self.device_slots)
+            .device_ids(device_ids.as_deref())
+            .build()
     }
 
     /// Analyze final chunk metadata; new blob data is already known to be live.
@@ -1679,8 +1666,9 @@ impl IncrementalWriter {
     }
     fn sort_directory_children(&mut self) {
         for inode in &mut self.inodes {
-            if let InodeData::Directory { children, .. } = &mut inode.data {
-                children.sort_by(|left, right| left.name.cmp(&right.name));
+            if let InodeData::Directory(dir) = &mut inode.data {
+                dir.children
+                    .sort_by(|left, right| left.name.cmp(&right.name));
             }
         }
     }
@@ -2130,14 +2118,12 @@ mod prune_tests {
             unreachable!()
         };
         assert_eq!(chunk_index_entries[0].device_id, 2);
-        let bootstrap = render_bootstrap_remapped(
-            &mut writer.inodes,
-            writer.epoch,
-            &writer.device_slots,
-            &writer.uuid,
-            Some(&ids),
-        )
-        .unwrap();
+        let bootstrap = BootstrapBuilder::new(&mut writer.inodes)
+            .epoch(writer.epoch)
+            .device_slots(&writer.device_slots)
+            .device_ids(Some(&ids))
+            .build()
+            .unwrap();
         let path = temp.path().join("pruned.boot");
         fs::write(&path, bootstrap).unwrap();
         let reader = ErofsReader::open_metadata_only(&path).unwrap();

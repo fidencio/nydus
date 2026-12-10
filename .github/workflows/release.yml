@@ -57,7 +57,7 @@ jobs:
           repo-token: ${{ github.token }}
 
       - name: Setup Go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: nydusify/go.mod
           cache-dependency-path: |
@@ -109,7 +109,7 @@ jobs:
           echo "tarball=${tarball}" >> "${GITHUB_ENV}"
 
       - name: Upload release tarball
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nydus-release-tarball-linux-${{ matrix.arch }}
           path: |
@@ -142,7 +142,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download release tarball
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nydus-release-tarball-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/tarball
@@ -190,7 +190,7 @@ jobs:
           touch "digests/${digest#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nydus-snapshotter-digest-${{ matrix.arch }}
           path: digests/*
@@ -212,7 +212,7 @@ jobs:
         run: echo "IMAGE=ghcr.io/$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')/nydus-snapshotter" >> "${GITHUB_ENV}"
 
       - name: Download digests
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: nydus-snapshotter-digest-*
           merge-multiple: true
@@ -256,7 +256,7 @@ jobs:
       contents: write
     steps:
       - name: Download release tarballs
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: nydus-release-tarball-*
           merge-multiple: true
@@ -267,6 +267,11 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: Nydus ${{ github.ref_name }}
+          body: |
+            ## Downloads
+
+            - **GitHub**: see **Assets** below (`nydus`, `nydusify` static binaries)
+            - **Mirror**: [npmmirror](https://registry.npmmirror.com/binary.html?path=nydus/${{ github.ref_name }}/) (synced within a few hours)
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
           files: nydus-tarball/*

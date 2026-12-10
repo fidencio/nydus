@@ -1,6 +1,6 @@
 [package]
 name = "nydus-format"
-version = "3.0.0-rc.1"
+version = "3.0.0-rc.2"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -10,7 +10,6 @@ readme = "README.md"
 
 [dependencies]
 blake3 = "1"
-zstd = "0.13"
 crc32c = "0.6"
 hex = { workspace = true }
 libc = { workspace = true }

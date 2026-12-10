@@ -15,7 +15,7 @@ use fuser::{
 
 use nydus_format::erofs::{
     ErofsInode, XattrEntry, EROFS_FT_BLKDEV, EROFS_FT_CHRDEV, EROFS_FT_DIR, EROFS_FT_FIFO,
-    EROFS_FT_REG_FILE, EROFS_FT_SOCK, EROFS_FT_SYMLINK,
+    EROFS_FT_REG_FILE, EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_UUID_SIZE,
 };
 use nydus_telemetry::metrics;
 
@@ -42,11 +42,14 @@ pub struct ErofsFs {
     no_open: AtomicBool,
     no_opendir: AtomicBool,
     no_xattr: bool,
+    inode_generation: Generation,
 }
 
 impl ErofsFs {
     pub fn new(reader: Arc<ErofsReader>) -> io::Result<Self> {
-        let root_nid = reader.superblock().root_nid();
+        let sb = reader.superblock();
+        let root_nid = sb.root_nid();
+        let inode_generation = Generation(u64::from(derive_inode_generation(&sb.uuid)));
         let root = reader.inode(root_nid)?;
         let no_xattr = reader
             .read_xattrs(root_nid, &root)?
@@ -59,6 +62,7 @@ impl ErofsFs {
             no_open: AtomicBool::new(false),
             no_opendir: AtomicBool::new(false),
             no_xattr,
+            inode_generation,
         })
     }
 
@@ -72,6 +76,18 @@ impl ErofsFs {
             negotiated.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT),
             Ordering::Relaxed,
         );
+    }
+
+    /// Returns the FUSE entry generation for `ino`.
+    ///
+    /// Linux's `fuse_lookup_name()` requires `FUSE_ROOT_ID` to carry
+    /// generation 0.
+    fn entry_generation(&self, ino: u64) -> Generation {
+        if ino == FUSE_ROOT_ID {
+            Generation(0)
+        } else {
+            self.inode_generation
+        }
     }
 
     fn ino_to_nid(&self, ino: u64) -> u64 {
@@ -141,10 +157,17 @@ impl ErofsFs {
         }
     }
 
-    /// Returns the nid `name` resolves to under the inode `parent_nid`, "."
-    /// being the inode itself whatever its type, see `FUSE_EXPORT_SUPPORT`.
+    /// Returns the nid `name` resolves to under `parent_nid`.
+    ///
+    /// Resolves `"."` and `"/"` to `parent_nid` regardless of inode type:
+    /// `"."` is used by `FUSE_EXPORT_SUPPORT`, and `"/"` is sent by
+    /// `fuse_dentry_revalidate()` on a disconnected anonymous dentry
+    /// (`d_obtain_alias`, `d_parent == d`, `d_name == "/"`) after overlayfs
+    /// decodes a lower FUSE origin handle following cache eviction. VFS path
+    /// splitting never passes `'/'` in a regular component, so `b"/"`
+    /// uniquely identifies disconnected-dentry self-revalidation.
     fn lookup_nid(&self, parent_nid: u64, name: &[u8]) -> io::Result<Option<u64>> {
-        if name == b"." {
+        if name == b"." || name == b"/" {
             return Ok(Some(parent_nid));
         }
         let parent = self.reader.inode(parent_nid)?;
@@ -271,7 +294,27 @@ fn erofs_ft_to_kind(ft: u8) -> FileType {
 }
 
 fn should_hide_xattr(ino: u64, entry: &XattrEntry) -> bool {
-    ino == FUSE_ROOT_ID && entry.is_nydus()
+    (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_dir_implicit()
+}
+
+/// Derives a deterministic 32-bit FUSE inode generation from the EROFS
+/// superblock UUID.
+///
+/// An all-zero legacy UUID maps to 0. Any non-zero UUID maps to a non-zero
+/// `u32` so it survives Linux VFS truncation into `inode->i_generation`.
+fn derive_inode_generation(uuid: &[u8; EROFS_UUID_SIZE]) -> u32 {
+    if *uuid == [0u8; EROFS_UUID_SIZE] {
+        return 0;
+    }
+
+    let folded = uuid.chunks_exact(4).fold(0u32, |acc, chunk| {
+        acc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+    });
+    if folded == 0 {
+        1
+    } else {
+        folded
+    }
 }
 
 impl Filesystem for ErofsFs {
@@ -289,6 +332,11 @@ impl Filesystem for ErofsFs {
         // Let the kernel resolve the file handle of an inode it evicted, by
         // looking up "." on it.
         let _ = config.add_capabilities(InitFlags::FUSE_EXPORT_SUPPORT);
+        // Let the kernel enforce POSIX ACL xattrs served by getxattr when
+        // xattrs are enabled.
+        if !self.no_xattr {
+            let _ = config.add_capabilities(InitFlags::FUSE_POSIX_ACL);
+        }
         if config
             .add_capabilities(InitFlags::FUSE_NO_OPEN_SUPPORT)
             .is_ok()
@@ -328,7 +376,11 @@ impl Filesystem for ErofsFs {
             match self.reader.inode(child_nid) {
                 Ok(child_inode) => {
                     let attr = self.make_attr(child_nid, &child_inode);
-                    reply.entry(&EROFS_FUSE_TIMEOUT, &attr, Generation(0));
+                    reply.entry(
+                        &EROFS_FUSE_TIMEOUT,
+                        &attr,
+                        self.entry_generation(attr.ino.0),
+                    );
                 }
                 Err(err) => {
                     m.fail();
@@ -575,7 +627,7 @@ impl Filesystem for ErofsFs {
                     OsStr::from_bytes(name),
                     &EROFS_FUSE_TIMEOUT,
                     &attr,
-                    Generation(0),
+                    self.entry_generation(ino),
                 ))
             });
         if let Err(err) = result {
@@ -718,13 +770,12 @@ impl Filesystem for ErofsFs {
 mod tests {
     use super::*;
     use crate::fuse::test_support::{Kernel, Opcode};
-    use nydus_core::build::bootstrap::render_bootstrap;
+    use nydus_core::build::bootstrap::BootstrapBuilder;
     use nydus_core::build::inode::InodeData;
     use nydus_core::build::inode::{build_tree, resolve_chunk_addrs};
     use nydus_format::erofs::{
         XattrEntry, EROFS_BLOCK_SIZE, EROFS_DIRENT_SIZE, EROFS_INODE_FLAT_INLINE,
-        EROFS_INODE_FLAT_PLAIN, EROFS_XATTR_INDEX_TRUSTED, EROFS_XATTR_INDEX_USER,
-        NYDUS_XATTR_SUFFIX_NO_XATTR,
+        EROFS_INODE_FLAT_PLAIN, NYDUS_XATTR_NO_XATTR,
     };
     use nydus_format::utils::bytes::{read_u32_at, read_u64_at};
     use std::collections::HashSet;
@@ -765,55 +816,25 @@ mod tests {
         resolve_chunk_addrs(&mut inodes, &writer).unwrap();
         let bootstrap = directory.path().join("bootstrap");
 
-        for (name_index, suffix, value, expected) in [
+        for (root_xattr, expected) in [
+            (XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1"), true),
+            (XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"0"), false),
+            (XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b""), false),
             (
-                EROFS_XATTR_INDEX_TRUSTED,
-                NYDUS_XATTR_SUFFIX_NO_XATTR,
-                b"1".as_slice(),
-                true,
-            ),
-            (
-                EROFS_XATTR_INDEX_TRUSTED,
-                NYDUS_XATTR_SUFFIX_NO_XATTR,
-                b"0".as_slice(),
+                XattrEntry::new(b"user.nydus.no_xattr", b"1".to_vec()).unwrap(),
                 false,
             ),
-            (
-                EROFS_XATTR_INDEX_TRUSTED,
-                NYDUS_XATTR_SUFFIX_NO_XATTR,
-                b"".as_slice(),
-                false,
-            ),
-            (
-                EROFS_XATTR_INDEX_USER,
-                NYDUS_XATTR_SUFFIX_NO_XATTR,
-                b"1".as_slice(),
-                false,
-            ),
-            (
-                EROFS_XATTR_INDEX_TRUSTED,
-                b"nydus.other".as_slice(),
-                b"1".as_slice(),
-                false,
-            ),
+            (XattrEntry::new_nydus(b"other", b"1"), false),
         ] {
-            inodes[0].xattrs = vec![XattrEntry {
-                name_index,
-                suffix: suffix.to_vec(),
-                value: value.to_vec(),
-            }];
-            inodes[1].xattrs = vec![XattrEntry {
-                name_index: EROFS_XATTR_INDEX_TRUSTED,
-                suffix: NYDUS_XATTR_SUFFIX_NO_XATTR.to_vec(),
-                value: b"1".to_vec(),
-            }];
-            let bytes = render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap();
+            inodes[0].xattrs = vec![root_xattr];
+            inodes[1].xattrs = vec![XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1")];
+            let bytes = BootstrapBuilder::new(&mut inodes).build().unwrap();
             fs::write(&bootstrap, bytes).unwrap();
             let reader = ErofsReader::open_metadata_only(&bootstrap).unwrap();
             let filesystem = ErofsFs::new(Arc::new(reader)).unwrap();
             assert_eq!(filesystem.no_xattr, expected);
         }
-        let marker = XattrEntry::new(b"trusted.nydus.no_xattr", b"1".to_vec()).unwrap();
+        let marker = XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1");
         assert!(should_hide_xattr(FUSE_ROOT_ID, &marker));
         assert!(!should_hide_xattr(FUSE_ROOT_ID + 1, &marker));
     }
@@ -834,7 +855,7 @@ mod tests {
         let bootstrap = directory.path().join("bootstrap");
         fs::write(
             &bootstrap,
-            render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
+            BootstrapBuilder::new(&mut inodes).build().unwrap(),
         )
         .unwrap();
         let filesystem = ErofsFs::new(Arc::new(
@@ -878,8 +899,8 @@ mod tests {
         writer.finish().unwrap();
         resolve_chunk_addrs(&mut inodes, &writer).unwrap();
         let mut devices = Vec::new();
-        if let InodeData::Directory { children, .. } = &mut inodes[0].data {
-            for child in children {
+        if let InodeData::Directory(dir) = &mut inodes[0].data {
+            for child in &mut dir.children {
                 let (file_type, mode) = match child.name.as_slice() {
                     b"chr" => (EROFS_FT_CHRDEV, libc::S_IFCHR),
                     b"blk" => (EROFS_FT_BLKDEV, libc::S_IFBLK),
@@ -897,7 +918,7 @@ mod tests {
         let bootstrap = directory.path().join("bootstrap");
         fs::write(
             &bootstrap,
-            render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
+            BootstrapBuilder::new(&mut inodes).build().unwrap(),
         )
         .unwrap();
         let filesystem = ErofsFs::new(Arc::new(
@@ -1019,7 +1040,7 @@ mod tests {
         let bootstrap = directory.path().join("bootstrap");
         fs::write(
             &bootstrap,
-            render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
+            BootstrapBuilder::new(&mut inodes).build().unwrap(),
         )
         .unwrap();
         let filesystem = ErofsFs::new(Arc::new(
@@ -1037,6 +1058,7 @@ mod tests {
 
         for inode in [root, file, dir, link, nid(dir, "child")] {
             assert_eq!(nid(inode, "."), inode);
+            assert_eq!(nid(inode, "/"), inode);
         }
         assert_eq!(nid(dir, ".."), root);
         assert_eq!(nid(root, ".."), root);
@@ -1047,6 +1069,83 @@ mod tests {
                 assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn derive_inode_generation_folds_superblock_uuid() {
+        let cancelling_uuid = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe,
+        ];
+        let mut distinct_uuid = cancelling_uuid;
+        distinct_uuid[0] ^= 0x55;
+
+        let test_cases = [
+            ([0u8; EROFS_UUID_SIZE], 0u32),
+            (cancelling_uuid, 1u32),
+            (distinct_uuid, 0x55u32),
+        ];
+
+        for (uuid, expected) in test_cases {
+            assert_eq!(derive_inode_generation(&uuid), expected);
+            assert_eq!(
+                derive_inode_generation(&uuid),
+                derive_inode_generation(&uuid)
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_reports_root_generation_zero_and_resolves_disconnected_slash() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("file"), b"x").unwrap();
+        let mut writer = crate::build::plain_blob_writer(
+            fs::File::create(directory.path().join("data")).unwrap(),
+            EROFS_BLOCK_SIZE,
+        );
+        let mut inodes =
+            build_tree(&source, &mut writer, EROFS_BLOCK_SIZE, &HashSet::new()).unwrap();
+        writer.finish().unwrap();
+        resolve_chunk_addrs(&mut inodes, &writer).unwrap();
+        let bootstrap = directory.path().join("bootstrap");
+        fs::write(
+            &bootstrap,
+            BootstrapBuilder::new(&mut inodes).build().unwrap(),
+        )
+        .unwrap();
+        let filesystem = ErofsFs::new(Arc::new(
+            ErofsReader::open_metadata_only(&bootstrap).unwrap(),
+        ))
+        .unwrap();
+        let expected_generation = filesystem.inode_generation.0;
+        assert_ne!(expected_generation, 0);
+        assert_eq!(filesystem.entry_generation(FUSE_ROOT_ID), Generation(0));
+        assert_eq!(
+            filesystem.entry_generation(FUSE_ROOT_ID + 1),
+            Generation(expected_generation)
+        );
+
+        let (_session, mut kernel) = Kernel::serve(filesystem);
+
+        for name in [b".\0".as_slice(), b"/\0".as_slice()] {
+            let (error, entry) = kernel.request(Opcode::Lookup, FUSE_ROOT_ID, name);
+            assert_eq!(error, 0);
+            assert_eq!(read_u64_at(&entry, 0), FUSE_ROOT_ID);
+            assert_eq!(read_u64_at(&entry, 8), 0);
+        }
+
+        let (error, entry) = kernel.request(Opcode::Lookup, FUSE_ROOT_ID, b"file\0");
+        assert_eq!(error, 0);
+        let file_ino = read_u64_at(&entry, 0);
+        assert_ne!(file_ino, FUSE_ROOT_ID);
+        assert_eq!(read_u64_at(&entry, 8), expected_generation);
+
+        let (error, entry) = kernel.request(Opcode::Lookup, file_ino, b"/\0");
+        assert_eq!(error, 0);
+        assert_eq!(read_u64_at(&entry, 0), file_ino);
+        assert_eq!(read_u64_at(&entry, 8), expected_generation);
     }
 
     #[test]
@@ -1076,7 +1175,7 @@ mod tests {
             let bootstrap = directory.path().join("bootstrap");
             fs::write(
                 &bootstrap,
-                render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
+                BootstrapBuilder::new(&mut inodes).build().unwrap(),
             )
             .unwrap();
             let filesystem = ErofsFs::new(Arc::new(
