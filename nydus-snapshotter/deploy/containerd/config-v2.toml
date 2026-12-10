@@ -6,9 +6,6 @@
 [proxy_plugins.nydus]
   type = "snapshot"
   address = "/run/nydus-snapshotter/nydus-snapshotter.sock"
-  # Tells containerd the snapshotter handles idmapped mounts itself (chowning
-  # only upperdir) instead of recursively lchowning the mountpoint.
-  capabilities = ["only-remap-ids"]
   # root lets CRI ImageFsInfo and kubelet imagefs eviction find the
   # snapshotter's filesystem; the annotations flag makes the unpacker pass
   # layer annotations to a proxy snapshotter.
