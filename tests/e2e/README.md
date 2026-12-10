@@ -35,7 +35,7 @@ and run through `sudo -E`.
 | `soak/`                     | Long parallel reads and mount cycles leak no fd, thread, mount or process.                                                              |
 | `dragonfly/`                | Reads through Dragonfly P2P, and fallback to the origin when it fails.                                                                  |
 | `registry/`                 | Origin reads, Basic/Bearer auth, redirects, HTTP retries/proxies, TLS trust and prefetch retries. |
-| `snapshotter/`              | nydus-snapshotter behind a real containerd (1.6, 2.x) and runc: blobs never pulled, nydus and OCI containers side by side, shared daemons stopped after GC, daemon kill and snapshotter restart, many daemons started at once, daemon metrics served by the snapshotter, prefetch label, private registry, unlabelled pulls refused, a pod over CRI, the shipped socket and service units, one daemon across containerd namespaces, a credential rotated through a Kubernetes secret, the gRPC health check, a config reload reaching a running daemon, a registry host sent to another server by `hosts.toml`, a container in a user namespace, the installer on a systemd node container (install, rerun, reboot, upgrade, token sync, the node label following what containerd has loaded). |
+| `snapshotter/`              | nydus-snapshotter behind a real containerd (1.6, 2.x) and runc: blobs never pulled, nydus and OCI containers side by side, shared daemons stopped after GC, daemon kill and snapshotter restart, many daemons started at once, daemon metrics served by the snapshotter, prefetch label, private registry, unlabelled pulls refused, a pod over CRI, the shipped service unit, one daemon across containerd namespaces, a credential rotated through a Kubernetes secret, the gRPC health check, a config reload reaching a running daemon, a registry host sent to another server by `hosts.toml` (including multi-CA TLS), an OCI layer stacked over a nydus bootstrap layer, blob cache GC eviction and active daemon protection, a container in a user namespace, the installer on a systemd node container (install, rerun, reboot, upgrade, token sync, the node label following what containerd has loaded). |
 | `experimental/<transport>/` | The nbd, fanotify and ublk adapters and their transport specifics; the uffd page-fault protocol.                                        |
 | `bench/`                    | Go benchmarks (`BenchmarkMount/<mode>`); they run only with `-bench`, as `make benchmark` does.                                                                    |
 
@@ -102,8 +102,9 @@ requests by itself; nothing is called from `ci.yml`.
   The baseline intentionally uses the current group-digest format; beta.1's
   old digest representation is not part of the supported compatibility window.
 - Release: static amd64 and arm64 binaries are built, checked for static
-  linking and a working `--help`, packaged with checksums, and published on
-  tags. Release runs only on tags and runs no test suites.
+  linking and a working `--help`, packaged with checksums and container images,
+  and published on tags (and as nightly releases on `main`/`v3` or manual
+  dispatch). Release runs no test suites.
 - Scheduled: the experimental transports and continuous ten-minute fuzz runs
   per target run on schedule. UFFD additionally repeats each real-fault
   copy/zeropage/zerocopy case 34 times. Dragonfly has its own daily schedule.
@@ -118,7 +119,7 @@ requests by itself; nothing is called from `ci.yml`.
 
 | Check | Coverage |
 | --- | --- |
-| `Lint / Lint` | Formatting/Clippy; golangci-lint over both Go modules, `manual`-tagged files included |
+| `Lint / Lint` | Formatting/Clippy; golangci-lint over all three Go modules, `manual`-tagged files included |
 | `CI / Test`, `CI / Test Nydusify`, `CI / Test Snapshotter` | Workspace unit/integration tests; nydusify unit/integration tests against the real builder; nydus-snapshotter unit tests as root, generated files checked |
 | `E2E Test / Build` | Shared GA binaries and coverage tools |
 | `E2E Test / e2e (image-tools)` | Build, tar, export, kernel, nydusify, API, registry and FUSE hot upgrade |

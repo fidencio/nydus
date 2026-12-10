@@ -148,6 +148,7 @@ func TestPreheatCredential_apply(t *testing.T) {
 }
 
 func TestFileSystem_PreheatImage(t *testing.T) {
+	releaseFirst := make(chan struct{})
 	tests := []struct {
 		name    string
 		running bool
@@ -253,7 +254,6 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 			name:    "reject when max concurrent preheats are active",
 			running: true,
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, f *fileSystem) {
-				releaseFirst := make(chan struct{})
 				m.StartTransientUnit(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, unit *systemd.Unit) error {
 					id := mockID
 					if unit.Name == mockOtherPreheatUnit {
@@ -271,10 +271,6 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 					}
 				}).AnyTimes()
 				m.ActiveState(gomock.Any(), mockOtherPreheatUnit).Return(systemd.ActiveStateInactive, nil).Times(1)
-				go func() {
-					time.Sleep(30 * time.Millisecond)
-					close(releaseFirst)
-				}()
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
@@ -282,6 +278,7 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 				other.ChainID = "sha256:" + mockOtherID
 				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.ErrorIs(f.PreheatImage(t.Context(), &other, mockPreheatCredential), errdefs.ErrResourceExhausted)
+				close(releaseFirst)
 
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)

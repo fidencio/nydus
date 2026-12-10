@@ -70,6 +70,7 @@ type node struct {
 	kubeconfig          string
 	selector            string
 	memoryHigh          string
+	gcInterval          string
 }
 
 type nodeOption func(*node)
@@ -80,6 +81,10 @@ func withCRI(pause string) nodeOption {
 
 func withKubeSecret(kubeconfig, selector string) nodeOption {
 	return func(n *node) { n.kubeconfig, n.selector = kubeconfig, selector }
+}
+
+func withGCInterval(interval string) nodeOption {
+	return func(n *node) { n.gcInterval = interval }
 }
 
 func newNode(t *testing.T, opts ...nodeOption) *node {
@@ -181,7 +186,7 @@ func (n *node) writeConfig(t *testing.T) {
 		cgroup["daemon"] = map[string]any{"memory_high": n.memoryHigh}
 	}
 
-	config, err := yaml.Marshal(map[string]any{
+	cfgMap := map[string]any{
 		"root_dir":    n.root,
 		"runtime_dir": n.runDir,
 		"grpc":        map[string]any{"addr": n.snapshotterAddress()},
@@ -192,7 +197,12 @@ func (n *node) writeConfig(t *testing.T) {
 		"containerd":  map[string]any{"addr": n.containerdAddress()},
 		"nydusd":      map[string]any{"binary": nydus},
 		"cgroup":      cgroup,
-	})
+	}
+	if n.gcInterval != "" {
+		cfgMap["gc"] = map[string]any{"interval": n.gcInterval}
+	}
+
+	config, err := yaml.Marshal(cfgMap)
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
@@ -408,6 +418,7 @@ func (n *node) restartSnapshotter(t *testing.T, name string, down func()) {
 
 	down()
 	n.startSnapshotter(t, name)
+	t.Cleanup(func() { n.removeContainers(t) })
 }
 
 func (n *node) login(t *testing.T, host, user, password string) {
@@ -485,6 +496,11 @@ type daemonConfig struct {
 		Config struct {
 			Addr string `yaml:"addr"`
 			Auth string `yaml:"auth"`
+			HTTP struct {
+				TLS struct {
+					CACerts []string `yaml:"ca_certs"`
+				} `yaml:"tls"`
+			} `yaml:"http"`
 		} `yaml:"config"`
 	} `yaml:"backend"`
 }

@@ -225,3 +225,86 @@ func TestSnapshotterRestart(t *testing.T) {
 	assertFiles(t, second, img)
 	assert.Equal(t, invocation, n.assertRunning(t, unit))
 }
+
+func TestCacheGC(t *testing.T) {
+	t.Parallel()
+	n := newNode(t, withGCInterval("1s"))
+	reg := registry.Start(t)
+	activeImg := newImage(t, reg, "snapshotter/cache-gc-active")
+	orphanImg := newImage(t, reg, "snapshotter/cache-gc-orphan")
+
+	activePulled := n.pull(t, activeImg.nydus)
+	orphanPulled := n.pull(t, orphanImg.nydus)
+	activeUnit := n.unit(t, activePulled)
+	orphanUnit := n.unit(t, orphanPulled)
+
+	activeContainer := n.start(t, activePulled)
+	orphanContainer := n.start(t, orphanPulled)
+	assertFiles(t, activeContainer, activeImg)
+	assertFiles(t, orphanContainer, orphanImg)
+
+	activeBlobs := nydusBlobIDs(t, n, activePulled)
+	orphanBlobs := nydusBlobIDs(t, n, orphanPulled)
+
+	var uniqueOrphans []string
+	for id := range orphanBlobs {
+		if _, shared := activeBlobs[id]; !shared {
+			uniqueOrphans = append(uniqueOrphans, id)
+		}
+	}
+
+	if !assert.NotEmpty(t, uniqueOrphans) {
+		t.FailNow()
+	}
+
+	orphanContainer.remove(t)
+	assert.NoError(t, n.client.ImageService().Delete(n.ctx, orphanImg.nydus, images.SynchronousDelete()))
+	n.gc(t)
+	waitStopped(t, orphanUnit, gcTimeout)
+
+	cacheDir := filepath.Join(n.root, "cache")
+	old := time.Now().Add(-time.Hour)
+	entries, err := os.ReadDir(cacheDir)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	for _, entry := range entries {
+		_ = os.Chtimes(filepath.Join(cacheDir, entry.Name()), old, old)
+	}
+
+	assert.Eventually(t, func() bool {
+		for _, id := range uniqueOrphans {
+			if _, err := os.Stat(filepath.Join(cacheDir, id+".blob.data")); !os.IsNotExist(err) {
+				return false
+			}
+		}
+
+		return true
+	}, gcTimeout, 200*time.Millisecond)
+
+	assert.Regexp(t, `(?m)^nydus_snapshotter_cache_evicted_bytes_total\{reason="orphan"\} [1-9]`, n.metrics(t))
+	for id := range activeBlobs {
+		assert.FileExists(t, filepath.Join(cacheDir, id+".blob.data"))
+	}
+
+	n.assertRunning(t, activeUnit)
+	assertFiles(t, activeContainer, activeImg)
+}
+
+func nydusBlobIDs(t *testing.T, n *node, img containerd.Image) map[string]struct{} {
+	t.Helper()
+	manifest, err := images.Manifest(n.ctx, n.client.ContentStore(), img.Target(), img.Platform())
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	ids := map[string]struct{}{}
+	for _, layer := range manifest.Layers {
+		if layer.Annotations[labelNydusBlob] == "true" {
+			ids[layer.Digest.Encoded()] = struct{}{}
+		}
+	}
+
+	return ids
+}

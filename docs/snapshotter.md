@@ -255,7 +255,7 @@ lock on the cache GC.
    job ends when the daemon is ready, and fails when the daemon exits or
    `mount_timeout` passes (`TimeoutStartUSec`).
 6. Check once what ready stands for: `mnt/` is a FUSE mount in mountinfo, and
-   `GET /metrics` on the API socket answers 200. Then ask the daemon what it
+   `GET /healthy` on the API socket answers 200. Then ask the daemon what it
    is with `GET /api/v1/daemon` and keep its version and capabilities in the
    daemon record, as kubelet asks a CRI runtime for its version when it
    connects. The path carries the API version: a daemon answering `404` is of
@@ -267,9 +267,8 @@ lock on the cache GC.
    `mount.Lookup` does; the mountpoint itself is never stat'ed, which fails or
    hangs on a dead FUSE server.
 7. On timeout or failure: `StopUnit`, wait for it, delete the record, return the
-   error. The daemon's logs stay for diagnosis: no unit or record names them
-   any longer, so a teardown pass removes them once they are a day old and the
-   image is unused.
+   error. The daemon logs to the systemd journal (`--log-journald`), so its
+   diagnostics stay in journald under the host's retention policy.
 
 Two Pods on the same image share the daemon. The key is the bootstrap
 **chain ID**, not the snapshot ID (which differs per containerd namespace) or a
@@ -283,12 +282,11 @@ silent second daemon, which would try a FUSE takeover on the same mountpoint.
 
 containerd calls backend `Remove` from its garbage collector while holding the
 per-snapshotter metadata write lock, and any error other than
-`FailedPrecondition` aborts the whole GC pass. So `Remove` only changes the
-metastore, removes directories asynchronously like containerd's overlay
-snapshotter with `sync_remove = false`, and signals the teardown worker. It never
-returns a teardown error.
+`FailedPrecondition` aborts the whole GC pass. So `Remove` only updates the
+metastore and never returns a teardown error; `Cleanup` removes orphaned
+snapshot directories and wakes the teardown worker.
 
-The worker (on every `Remove` and `Cleanup`, coalesced into one pass while a
+The worker (on every `Cleanup`, coalesced into one pass while a
 pass runs, at start and every minute; each pass bounded by that minute) walks
 the metastore once to mark the images any active or view snapshot of any
 namespace stands on, skips daemons both marked and running without a lock or a
@@ -613,8 +611,8 @@ flag, despite its name `uncleanIsFailure`, so it is passed as `false`.
 `/etc/nydus-snapshotter/config.yaml`, decoded with `gopkg.in/yaml.v3` as the Dragonfly
 components and the nydus daemon config are: strict (`KnownFields`) at start,
 while a reload that fails logs a warning and keeps the running config. Keys are
-snake_case, as in nydus-config. Durations use a `UnmarshalText` type (`10s`);
-sizes use `docker/go-units` (`1GiB`). `Validate()` runs after defaults are
+snake_case, as in nydus-config. Durations use `time.Duration` (`10s`);
+sizes use `alecthomas/units` (`1GiB`). `Validate()` runs after defaults are
 applied. The `cgroup` and `nydusd.config` sections are reloaded by polling the
 file, as Dragonfly does (`cmd/dependency`), which survives ConfigMap symlink
 swaps. A change of `nydusd.config` applies to newly started daemons, except
@@ -823,7 +821,7 @@ prefetch label   prefetch.scope ────────────────
 | `backend.config.addr` | Image reference host (`docker.io` → `https://registry-1.docker.io`); `server` from `hosts.toml`, parsed as containerd does (no scheme means `https`, a `/v2` API root is stripped because nydus appends it); `override_path` is rejected |
 | `backend.config.repository` | Image reference path (`library/` for docker.io official images) |
 | `backend.config.auth` | Keyring |
-| `backend.config.http.tls` | `hosts.toml`: `skip_verify`, CA files concatenated into one PEM; `client` certificates are rejected (unsupported by nydus); `[host]` mirrors are ignored |
+| `backend.config.http.tls` | `hosts.toml`: `skip_verify`, `ca_certs` list of CA file paths; `client` certificates are rejected (unsupported by nydus); `[host]` mirrors are ignored |
 | `backend.config.http` | `nydusd.config.backend.config.http`, key for key; `proxy` when its `addr` is set |
 | `backend.config.dragonfly` | `nydusd.config.backend.config.dragonfly`, key for key, when `scheduler_endpoint` is set (requires a `nydus` built with the `dragonfly` feature, as release builds are) |
 | `backend.config.fallback` | `nydusd.config.backend.config.fallback`, key for key |
@@ -835,9 +833,9 @@ prefetch label   prefetch.scope ────────────────
 ## Paths
 
 Every directory carries the program's name, `nydus-snapshotter`, under `/etc`,
-`/run`, `/var/lib`, `/var/log` and `/opt`, as containerd, stargz-snapshotter
+`/run`, `/var/lib` and `/opt`, as containerd, stargz-snapshotter
 and soci-snapshotter name theirs and as systemd's `ConfigurationDirectory=`,
-`RuntimeDirectory=`, `StateDirectory=` and `LogsDirectory=` lay a service out.
+`RuntimeDirectory=` and `StateDirectory=` lay a service out.
 No path carries a format version: versions live in the data, the stores'
 `v1` buckets. None of them is a path of the v2
 snapshotter (`/etc/nydus`, `/run/containerd-nydus`, `/var/lib/containerd-nydus`).
@@ -909,7 +907,7 @@ The bbolt `nydusd.db` holds:
 - `v1/version`: the count of compatible additions to the `v1` layout, as
   containerd's metadata store keeps one; an incompatible change moves to a
   `v2` bucket.
-- `v1/daemons`, keyed by chain ID, as JSON: `{chain_id, driver, image_ref,
+- `v1/daemons`, keyed by chain ID, as JSON: `{chain_id, state, driver, image_ref,
   bootstrap_path, blobs, mountpoint, socket_path, unit, version,
   capabilities, failed_at, created_at, updated_at}`. There is no PID; systemd is the source of truth
   for process state.
@@ -1263,7 +1261,7 @@ Metrics use the `nydus_snapshotter_` prefix, base units and `_total` counters
 | `nydus_snapshotter_running_preheats` | gauge | |
 | `nydus_snapshotter_cache_evicted_bytes_total` | counter | `reason`: `orphan`, `ttl`, `disk_usage` |
 
-Every start attempted counts in `daemon_starts_total`, so the failures are a
+Every start attempted counts in `nydus_snapshotter_daemon_start_total`, so the failures are a
 share of it, and the labelled counters report each known label value from 0,
 so a rate over one that has not counted yet is 0 and not absent
 (prometheus.io instrumentation practices).
@@ -1323,8 +1321,7 @@ keeps the first definition read, so one daemon never costs the scrape.
   kubeconfig and the service account token in sync. A preheat runs against a
   private registry the snapshotter has no credential for: a wrong password
   fails without echoing it, the right one downloads every blob, and the
-  container then starts and reads its files with no request to the registry. A failed case dumps the daemons'
-  logs and journal. Do not assert an immediate daemon stop after container
+  container then starts and reads its files with no request to the registry. A failed case dumps the snapshotter log and the slice's journal. Do not assert an immediate daemon stop after container
   removal, because backend `Remove` waits for containerd GC.
 
 ## References
