@@ -50,7 +50,8 @@ pub struct BlobPrefetcher {
     /// The per-blob prefetch timeout; `0s` disables the bound.
     timeout: Duration,
 
-    /// The cooperative interrupt flag: once raised, no new prefetch work is started.
+    /// The cooperative interrupt flag: once raised, no new blob is started and
+    /// the blobs in flight stop before their next batch.
     interrupt: Arc<AtomicBool>,
 
     /// The observer of every blob's prefetch result, refer to [`Self::observer`].
@@ -100,8 +101,8 @@ impl BlobPrefetcher {
     }
 
     /// Returns a handle to this prefetcher's interrupt flag. Storing `true`
-    /// prevents new prefetch work from starting so a detached prefetch thread
-    /// can wind down on unmount or failure.
+    /// starts no new blob and stops the blobs in flight before their next
+    /// batch, so a prefetch thread winds down on unmount or failure.
     pub fn interrupt(&self) -> Arc<AtomicBool> {
         self.interrupt.clone()
     }
@@ -237,9 +238,12 @@ impl BlobPrefetcher {
     /// Prefetches a single blob, notifying the observer and recording metrics.
     fn prefetch_blob(&self, blob_index: u16) {
         let metrics = &self.caches.metrics().storage;
-        let result =
-            self.caches
-                .prefetch_blob(blob_index, self.concurrent_request_count, self.timeout);
+        let result = self.caches.prefetch_blob(
+            blob_index,
+            self.concurrent_request_count,
+            self.timeout,
+            &self.interrupt,
+        );
 
         if let Some(observer) = &self.observer {
             observer(blob_index, &result);

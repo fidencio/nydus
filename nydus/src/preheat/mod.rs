@@ -103,8 +103,8 @@ impl Preheat {
     /// Downloads every blob of the image into the local cache.
     ///
     /// Returns once all blobs complete or on the first blob failure. Pending
-    /// blobs are skipped and in-flight downloads end with the process; chunks
-    /// already written remain cached for subsequent retries.
+    /// blobs are skipped and the blobs in flight stop before their next batch;
+    /// chunks already written remain cached for subsequent retries.
     pub fn run(self) -> Result<()> {
         let Self {
             blob_caches,
@@ -130,28 +130,30 @@ impl Preheat {
         progress.write(&state_file_path)?;
 
         // Download the blobs as a mount with `prefetch.scope: all` does. The
-        // observer raises the interrupt flag on the first failure so no further
-        // blob is started.
+        // observer raises the interrupt flag on the first failure after
+        // queuing it, so the blobs it stops never report before it.
         let (tx, rx) = mpsc::channel();
         let interrupt = blob_prefetcher.interrupt();
         let observer_tx = tx.clone();
         let blob_prefetcher = blob_prefetcher.observer(move |blob_index, result| {
             let event = match result {
                 Ok(()) => Event::BlobFinished(blob_index),
-                Err(err) => {
-                    interrupt.store(true, Ordering::Release);
-                    Event::BlobFailed(blob_index, nydus_error::report(err).to_string())
-                }
+                Err(err) => Event::BlobFailed(blob_index, nydus_error::report(err).to_string()),
             };
 
             if observer_tx.send(event).is_err() {
                 debug!("preheat ended, dropped an event");
             }
+
+            if result.is_err() {
+                interrupt.store(true, Ordering::Release);
+            }
         });
 
         // Open every blob cache first so sizes are known before downloads
         // start and a rejected blob fails early. Scoped spawning joins the
-        // worker automatically before `run` returns.
+        // worker before `run` returns, so every early return raises the
+        // interrupt flag and the join waits only for the batches in flight.
         let interrupt = blob_prefetcher.interrupt();
         thread::scope(|scope| {
             let (blob_caches, blob_indexes, interrupt) = (&blob_caches, &blob_indexes, &interrupt);
@@ -196,6 +198,8 @@ impl Preheat {
                         }
                     }
                     Ok(Event::BlobFailed(blob_index, reason)) => {
+                        interrupt.store(true, Ordering::Release);
+
                         let blob_name = match blob_ids.get(&blob_index) {
                             Some(blob_id) => format!("blob sha256:{}", hex::encode(blob_id)),
                             None => format!("blob {blob_index}"),
@@ -390,6 +394,7 @@ mod tests {
     use nydus_test_utils::fault::{Fault, FaultBackend, FaultRule};
     use nydus_test_utils::metadata::from_chunk_groups;
     use std::io;
+    use std::sync::atomic::AtomicBool;
     use std::time::Instant;
     use tempfile::tempdir;
 
@@ -589,6 +594,49 @@ mod tests {
             assert!(progress.description.contains("injected backend fault"));
             assert_fn(&progress, &backend);
         }
+    }
+
+    #[test]
+    fn run_stops_the_blobs_in_flight_at_the_first_failure() {
+        let dir = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let state_file = dir.path().join("state.json");
+        let backend = backend();
+        backend.inject(FaultRule::read(Fault::Error(io::ErrorKind::Other)).on_blob(BLOB_IDS[0]));
+        let owner = BlobCaches::new(
+            HashMap::from([(2, BLOB_IDS[1])]),
+            backend.clone(),
+            Some(cache_dir.path()),
+            None,
+            CacheOptions::default(),
+        )
+        .unwrap();
+        let _prefetch_lock = owner
+            .cache(2, ReadKind::Prefetch)
+            .unwrap()
+            .prefetch_lock(Duration::ZERO, &AtomicBool::new(false))
+            .unwrap();
+        let mut preheat = preheat(backend, cache_dir.path(), &state_file);
+        preheat.blob_prefetcher = BlobPrefetcher::new(
+            preheat.blob_caches.clone(),
+            preheat.blob_indexes.clone(),
+            2,
+            1,
+            PrefetchScope::All,
+            Duration::from_secs(10),
+        );
+
+        let start = Instant::now();
+        let err = preheat.run().unwrap_err();
+
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            err.to_string(),
+            read_progress(&state_file).unwrap().description
+        );
+        assert!(err
+            .to_string()
+            .starts_with(&format!("blob sha256:{}: ", hex::encode(BLOB_IDS[0]))));
     }
 
     #[test]

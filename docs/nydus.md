@@ -883,7 +883,8 @@ Current implementation notes:
 	sees every chunk group the preheat downloads the moment it is ready. See
 	[Cross-process cache sharing and prefetch dedup](#cross-process-cache-sharing-and-prefetch-dedup).
 - The first blob that fails ends the preheat: no further blob is started, and
-	the blobs in flight end with the process. A read the backend refused after
+	the blobs in flight stop before their next batch, or stop waiting for
+	another process's prefetch lock. A read the backend refused after
 	its own retries is sent once more at once, not after
 	`prefetch.retry_interval`. What was downloaded stays in the cache, so the
 	next preheat fetches only the rest, and an image whose blobs are all cached

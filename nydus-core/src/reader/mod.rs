@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use memmap2::Mmap;
@@ -464,7 +465,8 @@ impl ErofsReader {
         workers: usize,
         timeout: std::time::Duration,
     ) -> io::Result<()> {
-        self.blobs.prefetch_blob(blob_index, workers, timeout)
+        self.blobs
+            .prefetch_blob(blob_index, workers, timeout, &AtomicBool::new(false))
     }
 
     /// Returns all blob indexes ordered for prefetch: blobs listed in the root

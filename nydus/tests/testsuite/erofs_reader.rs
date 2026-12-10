@@ -1325,7 +1325,12 @@ fn optimize_accepts_layers_with_different_chunk_and_group_sizes() {
         .unwrap();
         reader
             .blob_caches()
-            .prefetch_blob(3, 2, std::time::Duration::from_secs(10))
+            .prefetch_blob(
+                3,
+                2,
+                std::time::Duration::from_secs(10),
+                &AtomicBool::new(false),
+            )
             .unwrap();
         backend.fail_next.store(true, Ordering::Relaxed);
         for (name, content) in &files {
