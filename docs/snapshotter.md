@@ -160,9 +160,11 @@ Layer annotations written by `nydusify` reach `Prepare` as labels through
 Each container resolves its own chain, so one Pod can run a nydus image and an
 OCI image side by side.
 
-These labels are honoured only on unpack keys (`extract-…`, the
-`snapshots.UnpackKeyFormat` prefix), so container annotations cannot forge a
-committed snapshot.
+These labels are honoured only on unpack keys: keys with the `extract-…` prefix
+of `snapshots.UnpackKeyFormat` that also carry `containerd.io/snapshot.ref`, as
+containerd's unpacker sets both. Container annotations cannot forge a committed
+snapshot, and a key a client names like an unpack key keeps its uid/gid
+mapping.
 
 CRI adds `containerd.io/snapshot/cri.image-ref` (and the other `cri.*` labels)
 only when `disable_snapshot_annotations = false`. The bootstrap snapshot keeps

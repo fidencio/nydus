@@ -45,8 +45,9 @@ type Driver interface {
 	// Args returns the daemon's arguments after the nydus binary.
 	Args(opts Options) []string
 
-	// Mounted reports whether the mountpoint is mounted.
-	Mounted(mountpoint string) (bool, error)
+	// Mounted returns those of the mountpoints that are mounted, reading the
+	// mount table once.
+	Mounted(mountpoints ...string) (map[string]struct{}, error)
 
 	// Unmount detaches what a mount left behind once the daemon stopped,
 	// a stale mount included; an absent mount is not an error.

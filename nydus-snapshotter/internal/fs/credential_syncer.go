@@ -110,11 +110,15 @@ func (c *credentialSyncer) enqueue() {
 		return
 	}
 
+	chainIDs := make(map[string]struct{}, len(daemons))
+	for _, daemon := range daemons {
+		chainIDs[daemon.ChainID] = struct{}{}
+	}
+
 	// Forget what was synced to daemons torn down since.
 	c.synced.Range(func(key, _ any) bool {
-		chainID := key.(string)
-		if !slices.ContainsFunc(daemons, func(daemon *store.Daemon) bool { return daemon.ChainID == chainID }) {
-			c.synced.Delete(chainID)
+		if _, ok := chainIDs[key.(string)]; !ok {
+			c.synced.Delete(key)
 		}
 
 		return true

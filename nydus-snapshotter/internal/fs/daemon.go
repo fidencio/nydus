@@ -128,7 +128,12 @@ func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, d *dae
 
 	// Check once what ready stands for, so a daemon that reported it without
 	// its mount or its API fails here and not under a container.
-	if err := f.checkDaemonHealth(ctx, d); err != nil {
+	mounted, err := f.driver.Mounted(d.metadata.Mountpoint)
+	if err != nil {
+		return err
+	}
+
+	if err := f.checkDaemonHealth(ctx, d, mounted); err != nil {
 		return fmt.Errorf("daemon %s reported ready but is not: %w", d.metadata.Unit, err)
 	}
 
@@ -219,7 +224,12 @@ func (f *fileSystem) stopDaemon(ctx context.Context, d *daemon) error {
 // not answer may still serve containers, so it is reported unavailable and
 // never stopped here; ReconcileDaemons stops it once unused.
 func (f *fileSystem) reuseDaemon(ctx context.Context, d *daemon, image *Image) (string, error) {
-	if err := f.checkDaemonHealth(ctx, d); err != nil {
+	mounted, err := f.driver.Mounted(d.metadata.Mountpoint)
+	if err != nil {
+		return "", err
+	}
+
+	if err := f.checkDaemonHealth(ctx, d, mounted); err != nil {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("check daemon %s: %w", d.metadata.Unit, ctx.Err())
 		}
@@ -454,15 +464,10 @@ func (f *fileSystem) buildDaemonUnit(cfg *config.Config, d *daemon, ref *registr
 	}, nil
 }
 
-// checkDaemonHealth returns nil when the daemon's mount is in place and its
-// API answers.
-func (f *fileSystem) checkDaemonHealth(ctx context.Context, d *daemon) error {
-	mounted, err := f.driver.Mounted(d.metadata.Mountpoint)
-	if err != nil {
-		return err
-	}
-
-	if !mounted {
+// checkDaemonHealth returns nil when the daemon's mountpoint is among mounted
+// and its API answers.
+func (f *fileSystem) checkDaemonHealth(ctx context.Context, d *daemon, mounted map[string]struct{}) error {
+	if _, ok := mounted[d.metadata.Mountpoint]; !ok {
 		return fmt.Errorf("%s is not mounted", d.metadata.Mountpoint)
 	}
 

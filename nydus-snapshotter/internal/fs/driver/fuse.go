@@ -9,6 +9,7 @@ package driver
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -41,28 +42,41 @@ func (f *fuseDriver) Args(opts Options) []string {
 	}
 }
 
-// Mounted reports whether mountpoint is mounted with FUSE. mountinfo lists
-// resolved paths, so the mountpoint's parent is resolved first; never the
-// mountpoint itself, whose lstat fails or hangs on a dead FUSE server.
-func (f *fuseDriver) Mounted(mountpoint string) (bool, error) {
-	parent, err := filepath.EvalSymlinks(filepath.Dir(mountpoint))
-	if err != nil {
-		return false, fmt.Errorf("resolve mountpoint: %w", err)
-	}
-
-	resolvedMountpoint := filepath.Join(parent, filepath.Base(mountpoint))
-	mounts, err := mountinfo.GetMounts(mountinfo.SingleEntryFilter(resolvedMountpoint))
-	if err != nil {
-		return false, fmt.Errorf("read mountinfo: %w", err)
-	}
-
-	for _, mount := range mounts {
-		if mount.FSType == "fuse" || strings.HasPrefix(mount.FSType, "fuse.") {
-			return true, nil
+// Mounted returns those of the mountpoints that are mounted with FUSE, reading
+// mountinfo once. mountinfo lists resolved paths, so each mountpoint's parent
+// is resolved first; never the mountpoint itself, whose lstat fails or hangs
+// on a dead FUSE server. A mountpoint whose parent is gone is not mounted.
+func (f *fuseDriver) Mounted(mountpoints ...string) (map[string]struct{}, error) {
+	// Map each resolved mountpoint to the one asked for.
+	resolved := make(map[string]string, len(mountpoints))
+	for _, mountpoint := range mountpoints {
+		parent, err := filepath.EvalSymlinks(filepath.Dir(mountpoint))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
 		}
+
+		if err != nil {
+			return nil, fmt.Errorf("resolve mountpoint: %w", err)
+		}
+
+		resolved[filepath.Join(parent, filepath.Base(mountpoint))] = mountpoint
 	}
 
-	return false, nil
+	mounts, err := mountinfo.GetMounts(func(info *mountinfo.Info) (skip, stop bool) {
+		_, ok := resolved[info.Mountpoint]
+		fuse := info.FSType == "fuse" || strings.HasPrefix(info.FSType, "fuse.")
+		return !ok || !fuse, false
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read mountinfo: %w", err)
+	}
+
+	mounted := make(map[string]struct{}, len(mounts))
+	for _, mount := range mounts {
+		mounted[resolved[mount.Mountpoint]] = struct{}{}
+	}
+
+	return mounted, nil
 }
 
 // Unmount detaches what a mount left behind once the daemon stopped, a stale

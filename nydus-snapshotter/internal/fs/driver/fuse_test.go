@@ -69,16 +69,17 @@ func TestFuseDriver_Mounted(t *testing.T) {
 		mounts  int
 		symlink bool
 		missing bool
-		expect  func(t *testing.T, mounted bool, err error)
+		notDir  bool
+		expect  func(t *testing.T, mountpoint string, mounted map[string]struct{}, err error)
 	}{
 		{
 			name:   "fuse mount",
 			fstype: mockFuseFSType,
 			mounts: 1,
-			expect: func(t *testing.T, mounted bool, err error) {
+			expect: func(t *testing.T, mountpoint string, mounted map[string]struct{}, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.True(mounted)
+				assert.Equal(map[string]struct{}{mountpoint: {}}, mounted)
 			},
 		},
 		{
@@ -86,38 +87,47 @@ func TestFuseDriver_Mounted(t *testing.T) {
 			fstype:  mockFuseFSType,
 			mounts:  1,
 			symlink: true,
-			expect: func(t *testing.T, mounted bool, err error) {
+			expect: func(t *testing.T, mountpoint string, mounted map[string]struct{}, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.True(mounted)
+				assert.Equal(map[string]struct{}{mountpoint: {}}, mounted)
 			},
 		},
 		{
 			name: "plain directory",
-			expect: func(t *testing.T, mounted bool, err error) {
+			expect: func(t *testing.T, mountpoint string, mounted map[string]struct{}, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.False(mounted)
+				assert.Empty(mounted)
 			},
 		},
 		{
 			name:   "mount of another file system",
 			fstype: "tmpfs",
 			mounts: 1,
-			expect: func(t *testing.T, mounted bool, err error) {
+			expect: func(t *testing.T, mountpoint string, mounted map[string]struct{}, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.False(mounted)
+				assert.Empty(mounted)
 			},
 		},
 		{
 			name:    "mountpoint whose dir does not exist",
 			missing: true,
-			expect: func(t *testing.T, mounted bool, err error) {
+			expect: func(t *testing.T, mountpoint string, mounted map[string]struct{}, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Empty(mounted)
+			},
+		},
+		{
+			name:   "mountpoint below a file",
+			notDir: true,
+			expect: func(t *testing.T, mountpoint string, mounted map[string]struct{}, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "resolve mountpoint")
-				assert.ErrorIs(err, os.ErrNotExist)
-				assert.False(mounted)
+				assert.ErrorIs(err, unix.ENOTDIR)
+				assert.Nil(mounted)
 			},
 		},
 	}
@@ -169,8 +179,16 @@ func TestFuseDriver_Mounted(t *testing.T) {
 				mountpoint = filepath.Join(mountpoint, "missing", "mnt")
 			}
 
-			mounted, err := (&fuseDriver{}).Mounted(mountpoint)
-			tc.expect(t, mounted, err)
+			if tc.notDir {
+				file := filepath.Join(t.TempDir(), "file")
+				assert.NoError(t, os.WriteFile(file, nil, 0o600))
+				mountpoint = filepath.Join(file, "dir", "mnt")
+			}
+
+			other := filepath.Join(t.TempDir(), "mnt")
+			assert.NoError(t, os.MkdirAll(other, 0o700))
+			mounted, err := (&fuseDriver{}).Mounted(mountpoint, other)
+			tc.expect(t, mountpoint, mounted, err)
 		})
 	}
 }
@@ -208,7 +226,7 @@ func TestFuseDriver_Unmount(t *testing.T) {
 				assert.NoError(err)
 				mounted, err := (&fuseDriver{}).Mounted(mountpoint)
 				assert.NoError(err)
-				assert.False(mounted)
+				assert.Empty(mounted)
 			},
 		},
 		{

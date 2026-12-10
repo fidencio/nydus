@@ -872,7 +872,16 @@ func TestFileSystem_MountImage(t *testing.T) {
 			)
 			driver.EXPECT().Name().Return(config.DriverFUSE).AnyTimes()
 			driver.EXPECT().Args(gomock.Any()).Return([]string{"fuse"}).AnyTimes()
-			driver.EXPECT().Mounted(gomock.Any()).DoAndReturn(func(string) (bool, error) { return mounted.Load(), nil }).AnyTimes()
+			driver.EXPECT().Mounted(gomock.Any()).DoAndReturn(func(mountpoints ...string) (map[string]struct{}, error) {
+				mountedMountpoints := make(map[string]struct{}, len(mountpoints))
+				for _, mountpoint := range mountpoints {
+					if mounted.Load() {
+						mountedMountpoints[mountpoint] = struct{}{}
+					}
+				}
+
+				return mountedMountpoints, nil
+			}).AnyTimes()
 
 			root := t.TempDir()
 			cfg := config.New()
@@ -1316,7 +1325,16 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			mounted.Store(true)
 			driver.EXPECT().Name().Return(config.DriverFUSE).AnyTimes()
 			driver.EXPECT().Args(gomock.Any()).Return([]string{"fuse"}).AnyTimes()
-			driver.EXPECT().Mounted(gomock.Any()).DoAndReturn(func(string) (bool, error) { return mounted.Load(), nil }).AnyTimes()
+			driver.EXPECT().Mounted(gomock.Any()).DoAndReturn(func(mountpoints ...string) (map[string]struct{}, error) {
+				mountedMountpoints := make(map[string]struct{}, len(mountpoints))
+				for _, mountpoint := range mountpoints {
+					if mounted.Load() {
+						mountedMountpoints[mountpoint] = struct{}{}
+					}
+				}
+
+				return mountedMountpoints, nil
+			}).AnyTimes()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			tc.mock(mockSystemd.EXPECT(), driver.EXPECT(), client.EXPECT(), cancel)
@@ -1419,7 +1437,16 @@ func TestFileSystem_MountImageReconcileDaemons(t *testing.T) {
 			var mounted atomic.Bool
 			driver.EXPECT().Name().Return(config.DriverFUSE).AnyTimes()
 			driver.EXPECT().Args(gomock.Any()).Return([]string{"fuse"}).AnyTimes()
-			driver.EXPECT().Mounted(gomock.Any()).DoAndReturn(func(string) (bool, error) { return mounted.Load(), nil }).AnyTimes()
+			driver.EXPECT().Mounted(gomock.Any()).DoAndReturn(func(mountpoints ...string) (map[string]struct{}, error) {
+				mountedMountpoints := make(map[string]struct{}, len(mountpoints))
+				for _, mountpoint := range mountpoints {
+					if mounted.Load() {
+						mountedMountpoints[mountpoint] = struct{}{}
+					}
+				}
+
+				return mountedMountpoints, nil
+			}).AnyTimes()
 
 			starting, proceed := make(chan struct{}), make(chan struct{})
 			state := func(context.Context, string) (systemd.ActiveState, error) {
@@ -1535,7 +1562,7 @@ func TestFileSystem_ReconcileDaemonsConcurrent(t *testing.T) {
 				driver := drivermocks.NewMockDriver(ctl)
 				driver.EXPECT().Name().Return(config.DriverFUSE).AnyTimes()
 				driver.EXPECT().Args(gomock.Any()).Return([]string{"fuse"}).AnyTimes()
-				driver.EXPECT().Mounted(gomock.Any()).Return(false, nil).AnyTimes()
+				driver.EXPECT().Mounted(gomock.Any()).Return(nil, nil).AnyTimes()
 				driver.EXPECT().Unmount(gomock.Any()).Return(nil).AnyTimes()
 
 				ids := make([]daemonID, tc.count)

@@ -55,18 +55,22 @@ func (mr *MockDriverMockRecorder) Args(opts any) *gomock.Call {
 }
 
 // Mounted mocks base method.
-func (m *MockDriver) Mounted(mountpoint string) (bool, error) {
+func (m *MockDriver) Mounted(mountpoints ...string) (map[string]struct{}, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Mounted", mountpoint)
-	ret0, _ := ret[0].(bool)
+	varargs := []any{}
+	for _, a := range mountpoints {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "Mounted", varargs...)
+	ret0, _ := ret[0].(map[string]struct{})
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // Mounted indicates an expected call of Mounted.
-func (mr *MockDriverMockRecorder) Mounted(mountpoint any) *gomock.Call {
+func (mr *MockDriverMockRecorder) Mounted(mountpoints ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Mounted", reflect.TypeOf((*MockDriver)(nil).Mounted), mountpoint)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Mounted", reflect.TypeOf((*MockDriver)(nil).Mounted), mountpoints...)
 }
 
 // Name mocks base method.

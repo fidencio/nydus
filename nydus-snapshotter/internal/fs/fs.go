@@ -567,10 +567,25 @@ func (f *fileSystem) Close() {
 // do not answer. A daemon that does not answer may still serve its containers,
 // so it is never stopped here.
 func (f *fileSystem) probeDaemons(ctx context.Context, cfg *config.Config, ids []daemonID) {
+	daemons := make([]*daemon, 0, len(ids))
+	mountpoints := make([]string, 0, len(ids))
+	for _, id := range ids {
+		daemon := f.newDaemon(cfg, id)
+		daemons = append(daemons, daemon)
+		mountpoints = append(mountpoints, daemon.metadata.Mountpoint)
+	}
+
+	// Read the mount table once for the pass, not once per daemon.
+	mounted, err := f.driver.Mounted(mountpoints...)
+	if err != nil {
+		log.G(ctx).WithError(err).Warn("read daemon mounts")
+		return
+	}
+
 	var unresponsiveCount atomic.Int64
-	workqueue.ParallelizeUntil(ctx, maxConcurrentDaemons, len(ids), func(i int) {
-		daemon := f.newDaemon(cfg, ids[i])
-		if err := f.checkDaemonHealth(ctx, daemon); err != nil && ctx.Err() == nil {
+	workqueue.ParallelizeUntil(ctx, maxConcurrentDaemons, len(daemons), func(i int) {
+		daemon := daemons[i]
+		if err := f.checkDaemonHealth(ctx, daemon, mounted); err != nil && ctx.Err() == nil {
 			unresponsiveCount.Add(1)
 			log.G(ctx).WithError(err).WithField("unit", daemon.metadata.Unit).Warn("daemon does not answer, its containers may hang")
 		}
