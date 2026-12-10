@@ -552,31 +552,35 @@ func TestFileSystem_MountImage(t *testing.T) {
 			},
 		},
 		{
-			name: "coalesce concurrent mounts of a running daemon via singleflight",
+			name: "fail only the mount whose request is done",
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
 				mounted.Store(true)
 				assert.NoError(t, f.store.PutDaemon(mockRecord))
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
-				mc.CheckHealth(gomock.Any()).DoAndReturn(func(context.Context) error {
-					time.Sleep(30 * time.Millisecond)
-					return nil
-				}).Times(1)
+				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(2)
+				mc.CheckHealth(gomock.Any()).DoAndReturn(func(ctx context.Context) error {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(100 * time.Millisecond):
+						return nil
+					}
+				}).Times(2)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				var wg sync.WaitGroup
-				errs := make(chan error, 10)
-				for range 10 {
-					wg.Go(func() {
-						_, err := f.MountImage(t.Context(), image)
-						errs <- err
-					})
-				}
-				wg.Wait()
-				close(errs)
-				for err := range errs {
-					assert.NoError(err)
-				}
+				ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+				defer cancel()
+
+				done := make(chan error, 1)
+				go func() {
+					_, err := f.MountImage(ctx, image)
+					done <- err
+				}()
+
+				time.Sleep(10 * time.Millisecond)
+				_, err := f.MountImage(t.Context(), image)
+				assert.NoError(err)
+				assert.ErrorIs(<-done, context.DeadlineExceeded)
 			},
 		},
 		{
