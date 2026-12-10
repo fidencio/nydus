@@ -137,11 +137,9 @@ func (g *gc) Run(ctx context.Context) {
 //	[2] select eviction targets (skipping running & age < minEvictAge)
 //	    selectEvictions ─▶ orphan ─▶ TTL expired ─▶ LRU until disk <= low threshold
 //
-//	[3] unlink files in batches under g.mu write lock (blocks starting daemons)
-//	    evictBatch     ─▶ recheck running ─▶ remove <cache_dir>/<blob>.{blob.meta,blob.data,group.map,prefetch.lock}
-//
-//	[4] delete evicted blob metadata
-//	    <root_dir>/nydusd.db ◀─ DeleteBlobs (evicted IDs)
+//	[3] evict in batches under g.mu write lock (blocks starting daemons)
+//	    evictBatch           ─▶ recheck running ─▶ remove <cache_dir>/<blob>.{blob.meta,blob.data,group.map,prefetch.lock}
+//	    <root_dir>/nydusd.db ◀─ DeleteBlobs (IDs evicted by the batch)
 func (g *gc) evict(ctx context.Context) error {
 	// Load referenced blobs before touching the cache directory.
 	running, err := g.running(ctx)
@@ -170,25 +168,11 @@ func (g *gc) evict(ctx context.Context) error {
 		return nil
 	}
 
-	// Evict in batches and forget their records on return.
-	evicted := make([]string, 0, len(evictions))
-	defer func() {
-		if len(evicted) == 0 {
-			return
-		}
-
-		if err := g.store.DeleteBlobs(evicted); err != nil {
-			log.G(ctx).WithError(err).Warn("forget evicted blobs")
-		}
-	}()
-
+	// Evict in batches.
 	for batch := range slices.Chunk(evictions, evictBatchSize) {
-		ids, err := g.evictBatch(ctx, batch)
-		if err != nil {
+		if err := g.evictBatch(ctx, batch); err != nil {
 			return err
 		}
-
-		evicted = append(evicted, ids...)
 	}
 
 	return nil
@@ -363,10 +347,10 @@ func (g *gc) selectByDiskUsage(ctx context.Context, usedSize, totalSize, evictSi
 }
 
 // evictBatch rechecks a batch of targets against running daemons under the
-// write lock, unlinks their files, and returns the evicted blob IDs.
-func (g *gc) evictBatch(ctx context.Context, batch []eviction) ([]string, error) {
+// write lock, unlinks their files and forgets their records.
+func (g *gc) evictBatch(ctx context.Context, batch []eviction) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 
 	g.mu.Lock()
@@ -378,7 +362,7 @@ func (g *gc) evictBatch(ctx context.Context, batch []eviction) ([]string, error)
 
 	running, err := g.running(recheckCtx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	evicted := make([]string, 0, len(batch))
@@ -418,7 +402,17 @@ func (g *gc) evictBatch(ctx context.Context, batch []eviction) ([]string, error)
 		evicted = append(evicted, target.blob.id)
 	}
 
-	return evicted, nil
+	if len(evicted) == 0 {
+		return nil
+	}
+
+	// Forget the records under the lock: a daemon that starts after the batch
+	// records its blobs anew, and that record must stay.
+	if err := g.store.DeleteBlobs(evicted); err != nil {
+		log.G(ctx).WithError(err).Warn("forget evicted blobs")
+	}
+
+	return nil
 }
 
 // diskUsage returns the used and total bytes the disk thresholds apply to.

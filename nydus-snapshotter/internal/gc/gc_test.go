@@ -88,6 +88,37 @@ func TestGC_evict(t *testing.T) {
 			},
 		},
 		{
+			name:  "keep the records a daemon start writes between batches",
+			files: mockOrphanFiles(evictBatchSize + 1),
+			prepare: func(t *testing.T, g *gc) {
+				calls := 0
+				g.running = func(context.Context) (map[string]struct{}, error) {
+					calls++
+					if calls < 3 {
+						return map[string]struct{}{}, nil
+					}
+
+					running := make(map[string]struct{}, evictBatchSize+1)
+					ids := make([]string, 0, evictBatchSize+1)
+					for i := range evictBatchSize + 1 {
+						id := fmt.Sprintf("%02d", i)
+						running[id] = struct{}{}
+						ids = append(ids, id)
+					}
+
+					assert.NoError(t, g.store.UpdateBlobs(ids, func(blob *store.Blob) { blob.UsageCount++ }))
+					return running, nil
+				}
+			},
+			expect: func(t *testing.T, dir string, s store.Store, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				blobs, err := s.ListBlobs()
+				assert.NoError(err)
+				assert.Len(blobs, evictBatchSize+1)
+			},
+		},
+		{
 			name:     "stop a round whose context is done",
 			files:    map[string]time.Time{"a.blob.data": mockOld},
 			canceled: true,
@@ -388,9 +419,10 @@ func TestGC_evictBatch(t *testing.T) {
 				defer f.Close()
 				assert.NoError(unix.Flock(int(f.Fd()), unix.LOCK_EX))
 
-				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
+				assert.NoError(g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}}))
+				blobs, err := g.store.ListBlobs()
 				assert.NoError(err)
-				assert.Empty(evicted)
+				assert.Len(blobs, 1)
 				assert.FileExists(lock)
 			},
 		},
@@ -401,9 +433,10 @@ func TestGC_evictBatch(t *testing.T) {
 				lock := filepath.Join(dir, "a.prefetch.lock")
 				assert.NoError(os.WriteFile(lock, nil, 0o644))
 
-				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
+				assert.NoError(g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}}))
+				blobs, err := g.store.ListBlobs()
 				assert.NoError(err)
-				assert.Equal([]string{"a"}, evicted)
+				assert.Empty(blobs)
 				assert.NoFileExists(lock)
 			},
 		},
@@ -416,9 +449,10 @@ func TestGC_evictBatch(t *testing.T) {
 				assert.NoError(os.WriteFile(data, nil, 0o644))
 				assert.NoError(os.WriteFile(groupMap, nil, 0o644))
 
-				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
+				assert.NoError(g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}}))
+				blobs, err := g.store.ListBlobs()
 				assert.NoError(err)
-				assert.Equal([]string{"a"}, evicted)
+				assert.Empty(blobs)
 				assert.NoFileExists(data)
 				assert.NoFileExists(groupMap)
 				assert.NoFileExists(filepath.Join(dir, "a.prefetch.lock"))
@@ -438,9 +472,10 @@ func TestGC_evictBatch(t *testing.T) {
 				assert.NoError(unix.Flock(int(stale.Fd()), unix.LOCK_EX))
 				assert.NoError(os.Remove(lock))
 
-				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
+				assert.NoError(g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}}))
+				blobs, err := g.store.ListBlobs()
 				assert.NoError(err)
-				assert.Equal([]string{"a"}, evicted)
+				assert.Empty(blobs)
 				assert.NoFileExists(data)
 				assert.NoFileExists(lock)
 			},
@@ -453,9 +488,10 @@ func TestGC_evictBatch(t *testing.T) {
 				assert.NoError(os.WriteFile(data, nil, 0o644))
 				g.dir = data
 
-				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
+				assert.NoError(g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}}))
+				blobs, err := g.store.ListBlobs()
 				assert.NoError(err)
-				assert.Empty(evicted)
+				assert.Len(blobs, 1)
 				assert.FileExists(data)
 			},
 		},
@@ -467,9 +503,10 @@ func TestGC_evictBatch(t *testing.T) {
 				assert.NoError(os.MkdirAll(filepath.Join(data, "child"), 0o755))
 				assert.NoError(os.Chtimes(data, mockOld, mockOld))
 
-				evicted, err := g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}})
+				assert.NoError(g.evictBatch(t.Context(), []eviction{{blob: &blob{id: "a"}, reason: metrics.EvictionReasonOrphan}}))
+				blobs, err := g.store.ListBlobs()
 				assert.NoError(err)
-				assert.Empty(evicted)
+				assert.Len(blobs, 1)
 				assert.DirExists(data)
 			},
 		},
@@ -478,8 +515,15 @@ func TestGC_evictBatch(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
+			s, err := store.New(filepath.Join(t.TempDir(), "nydusd.db"))
+			if !assert.NoError(t, err) {
+				t.FailNow()
+			}
+			defer s.Close()
+			assert.NoError(t, s.PutBlobs([]*store.Blob{{ID: "a", UpdatedAt: mockOld}}))
+
 			running := func(context.Context) (map[string]struct{}, error) { return nil, nil }
-			tc.expect(t, &gc{cfg: mockGCConfig, dir: dir, running: running}, dir)
+			tc.expect(t, &gc{cfg: mockGCConfig, dir: dir, store: s, running: running}, dir)
 		})
 	}
 }
