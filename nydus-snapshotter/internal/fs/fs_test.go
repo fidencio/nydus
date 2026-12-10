@@ -927,7 +927,6 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
 				gomock.InOrder(
 					ms.StopUnit(gomock.Any(), mockUnit).Return(nil).Times(1),
 					md.Unmount(gomock.Any()).Return(nil).Times(1),
@@ -975,6 +974,24 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			},
 		},
 		{
+			name: "record a used daemon that exited without counting users again",
+			used: []ListUsedImagesFunc{mockUsed, func(context.Context) (map[string]struct{}, error) {
+				return map[string]struct{}{}, errors.New("foo")
+			}},
+			runtimeDir: true,
+			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
+				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
+				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateInactive, nil).Times(1)
+			},
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				record, err := f.store.GetDaemon(mockChainID)
+				assert.NoError(err)
+				assert.WithinDuration(time.Now(), record.FailedAt, time.Minute)
+			},
+		},
+		{
 			name: "keep the record of a used daemon gone with a reboot",
 			used: []ListUsedImagesFunc{mockUsed},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
@@ -994,7 +1011,6 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			used: []ListUsedImagesFunc{mockUnused},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateInactive, nil).Times(1)
 				gomock.InOrder(
 					ms.StopUnit(gomock.Any(), mockUnit).Return(nil).Times(1),
 					md.Unmount(gomock.Any()).Return(nil).Times(1),
@@ -1063,7 +1079,6 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			unresponsive: true,
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateInactive, nil).Times(1)
 				gomock.InOrder(
 					ms.StopUnit(gomock.Any(), mockUnit).Return(nil).Times(1),
 					md.Unmount(gomock.Any()).Return(nil).Times(1),
@@ -1148,9 +1163,9 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 		},
 		{
 			name: "daemon state cannot be read",
-			used: []ListUsedImagesFunc{mockUnused},
+			used: []ListUsedImagesFunc{mockUsed},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
-				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
+				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveState(""), errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
@@ -1165,7 +1180,6 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			used: []ListUsedImagesFunc{mockUnused, mockUsed},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
@@ -1239,7 +1253,6 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			used: []ListUsedImagesFunc{mockUnused},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
 				ms.StopUnit(gomock.Any(), mockUnit).Return(errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
@@ -1254,7 +1267,6 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 			used: []ListUsedImagesFunc{mockUnused},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
 				gomock.InOrder(
 					ms.StopUnit(gomock.Any(), mockUnit).Return(nil).Times(1),
 					md.Unmount(gomock.Any()).Return(errors.New("foo")).Times(1),
@@ -1513,7 +1525,6 @@ func TestFileSystem_ReconcileDaemonsConcurrent(t *testing.T) {
 
 				stopping, proceed := &atomic.Int32{}, make(chan struct{})
 				mockSystemd.EXPECT().ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(units, nil).Times(1)
-				mockSystemd.EXPECT().ActiveState(gomock.Any(), gomock.Any()).Return(systemd.ActiveStateActive, nil).Times(tc.count)
 				tc.mock(mockSystemd.EXPECT(), ids, stopping, proceed)
 
 				root := t.TempDir()

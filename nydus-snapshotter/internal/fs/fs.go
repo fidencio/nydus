@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -79,8 +80,8 @@ type FileSystem interface {
 	MountImage(ctx context.Context, image *Image) (string, error)
 
 	// ReconcileDaemons stops every daemon whose image is no longer used,
-	// forgets daemons that are gone, probes active daemons and retries
-	// deferred cgroup limits.
+	// forgets daemons that are gone, records daemons that exited while in use,
+	// probes active daemons and retries deferred cgroup limits.
 	ReconcileDaemons(ctx context.Context, listUsedImages ListUsedImagesFunc) error
 
 	// ListRunningBlobs returns the IDs of the blobs every recorded daemon or
@@ -390,8 +391,8 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 }
 
 // ReconcileDaemons stops every daemon whose image is no longer used, forgets
-// daemons that are gone, probes active daemons and retries deferred cgroup
-// limits.
+// daemons that are gone, records daemons that exited while in use, probes
+// active daemons and retries deferred cgroup limits.
 //
 //	[1] retry any deferred cgroup limits
 //	    cgroupLimitsDeferred ─▶ applyCgroupLimits
@@ -400,8 +401,9 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 //	    ListUnits (nydusd-*.service) ∪ ListDaemons (nydusd.db)
 //
 //	[3] partition by snapshot usage (used) and unit state
-//	    unused or not running ─▶ reconcileDaemon in parallel (lock ─▶ recheck ─▶ stopDaemon)
-//	    in use & active       ─▶ probeDaemons (health check, warn once on hang)
+//	    unused               ─▶ stopUnusedDaemon in parallel (lock ─▶ count users again ─▶ stopDaemon)
+//	    in use & not running ─▶ recordDaemonExit in parallel (lock ─▶ ActiveState ─▶ mark FailedAt)
+//	    in use & active      ─▶ probeDaemons (health check, warn once on hang)
 func (f *fileSystem) ReconcileDaemons(ctx context.Context, listUsedImages ListUsedImagesFunc) error {
 	// Retry deferred limits: usage may have dropped below a memory.max, and
 	// what failed may work now.
@@ -431,26 +433,28 @@ func (f *fileSystem) ReconcileDaemons(ctx context.Context, listUsedImages ListUs
 		}
 	}
 
-	// Mark the images in use with one walk; only the other daemons are
-	// checked again under their lock.
+	// Mark the images in use with one walk; only the unused daemons are
+	// counted again under their lock.
 	usedChainIDs, err := listUsedImages(ctx)
 	if err != nil {
 		return err
 	}
 
-	// A running daemon in use is kept, and probed once it is active. Any
-	// other is reconciled.
-	var reconcileIDs, activeIDs []daemonID
+	// A running daemon in use is kept, and probed once it is active.
+	var unusedIDs, exitedIDs, activeIDs []daemonID
 	runningCount := 0
 	for id, state := range daemonStates {
 		if state.Running() {
 			runningCount++
 		}
 
-		_, ok := usedChainIDs[id.ChainID()]
-		if !ok || !state.Running() {
-			reconcileIDs = append(reconcileIDs, id)
-		} else if state == systemd.ActiveStateActive {
+		_, used := usedChainIDs[id.ChainID()]
+		switch {
+		case !used:
+			unusedIDs = append(unusedIDs, id)
+		case !state.Running():
+			exitedIDs = append(exitedIDs, id)
+		case state == systemd.ActiveStateActive:
 			activeIDs = append(activeIDs, id)
 		}
 	}
@@ -458,17 +462,24 @@ func (f *fileSystem) ReconcileDaemons(ctx context.Context, listUsedImages ListUs
 
 	// Reconcile the candidates in parallel, each under the lock of its image.
 	// One that fails keeps its error and does not hold up the others.
-	errs := make([]error, len(reconcileIDs))
-	workqueue.ParallelizeUntil(ctx, maxConcurrentDaemons, len(reconcileIDs), func(i int) {
-		if err := f.reconcileDaemon(ctx, cfg, reconcileIDs[i], listUsedImages); err != nil {
-			errs[i] = fmt.Errorf("reconcile %s: %w", reconcileIDs[i].Unit(), err)
+	stopErrs := make([]error, len(unusedIDs))
+	workqueue.ParallelizeUntil(ctx, maxConcurrentDaemons, len(unusedIDs), func(i int) {
+		if err := f.stopUnusedDaemon(ctx, cfg, unusedIDs[i], listUsedImages); err != nil {
+			stopErrs[i] = fmt.Errorf("reconcile %s: %w", unusedIDs[i].Unit(), err)
+		}
+	})
+
+	exitErrs := make([]error, len(exitedIDs))
+	workqueue.ParallelizeUntil(ctx, maxConcurrentDaemons, len(exitedIDs), func(i int) {
+		if err := f.recordDaemonExit(ctx, cfg, exitedIDs[i]); err != nil {
+			exitErrs[i] = fmt.Errorf("reconcile %s: %w", exitedIDs[i].Unit(), err)
 		}
 	})
 
 	f.probeDaemons(ctx, cfg, activeIDs)
 
 	// A pass that ended early says so; what it left, the next one picks up.
-	return errors.Join(append(errs, ctx.Err())...)
+	return errors.Join(slices.Concat(stopErrs, exitErrs, []error{ctx.Err()})...)
 }
 
 // ListRunningBlobs returns the IDs of the blobs every recorded daemon or
@@ -566,9 +577,9 @@ func (f *fileSystem) probeDaemons(ctx context.Context, cfg *config.Config, ids [
 	metrics.UnresponsiveDaemonGauge.Set(float64(unresponsiveCount.Load()))
 }
 
-// reconcileDaemon stops the daemon of an image when unused, or records an
-// unexpected exit when in use and no longer running.
-func (f *fileSystem) reconcileDaemon(ctx context.Context, cfg *config.Config, id daemonID, listUsedImages ListUsedImagesFunc) error {
+// stopUnusedDaemon stops the daemon of an image the pass found unused, unless
+// a container took the image before the lock was held.
+func (f *fileSystem) stopUnusedDaemon(ctx context.Context, cfg *config.Config, id daemonID, listUsedImages ListUsedImagesFunc) error {
 	if err := f.daemonLocker.Lock(ctx, string(id)); err != nil {
 		return err
 	}
@@ -580,7 +591,25 @@ func (f *fileSystem) reconcileDaemon(ctx context.Context, cfg *config.Config, id
 	if err != nil {
 		return err
 	}
-	_, inUse := usedChainIDs[id.ChainID()]
+
+	if _, used := usedChainIDs[id.ChainID()]; used {
+		return nil
+	}
+
+	daemon := f.newDaemon(cfg, id)
+	log.G(ctx).WithField("unit", daemon.metadata.Unit).Info("stopping unused daemon")
+	return f.stopDaemon(ctx, daemon)
+}
+
+// recordDaemonExit records the unexpected exit of a daemon the pass found in
+// use, unless it runs again once the lock is held. Users are not counted
+// again: an image whose last container went meanwhile is stopped by the next
+// pass.
+func (f *fileSystem) recordDaemonExit(ctx context.Context, cfg *config.Config, id daemonID) error {
+	if err := f.daemonLocker.Lock(ctx, string(id)); err != nil {
+		return err
+	}
+	defer f.daemonLocker.Unlock(string(id))
 
 	daemon := f.newDaemon(cfg, id)
 	state, err := f.systemd.ActiveState(ctx, daemon.metadata.Unit)
@@ -588,41 +617,36 @@ func (f *fileSystem) reconcileDaemon(ctx context.Context, cfg *config.Config, id
 		return err
 	}
 
-	if inUse && state.Running() {
+	if state.Running() {
 		return nil
 	}
 
-	if inUse {
-		// Keep the metadata, so the daemon's files are cleaned up once unused.
-		// A daemon whose tmpfs runtime dir is gone went with a reboot, which
-		// is no crash.
-		if _, err := os.Stat(daemon.runtimeDir); err != nil {
-			return nil
-		}
-
-		// Mark the failure once in persisted metadata so restarts do not double
-		// count or re-report it; the next start writes fresh metadata.
-		metadata, err := f.store.GetDaemon(daemon.metadata.ChainID)
-		if err != nil {
-			return err
-		}
-
-		if !metadata.FailedAt.IsZero() {
-			return nil
-		}
-
-		metadata.FailedAt = time.Now().UTC()
-		if err := f.store.PutDaemon(metadata); err != nil {
-			return err
-		}
-
-		metrics.DaemonUnexpectedExitCount.Inc()
-		log.G(ctx).WithField("unit", metadata.Unit).Warn("daemon exited while in use, its containers must be recreated")
+	// Keep the metadata, so the daemon's files are cleaned up once unused.
+	// A daemon whose tmpfs runtime dir is gone went with a reboot, which is
+	// no crash.
+	if _, err := os.Stat(daemon.runtimeDir); err != nil {
 		return nil
 	}
 
-	log.G(ctx).WithField("unit", daemon.metadata.Unit).Info("stopping unused daemon")
-	return f.stopDaemon(ctx, daemon)
+	// Mark the failure once in persisted metadata so restarts do not double
+	// count or re-report it; the next start writes fresh metadata.
+	metadata, err := f.store.GetDaemon(daemon.metadata.ChainID)
+	if err != nil {
+		return err
+	}
+
+	if !metadata.FailedAt.IsZero() {
+		return nil
+	}
+
+	metadata.FailedAt = time.Now().UTC()
+	if err := f.store.PutDaemon(metadata); err != nil {
+		return err
+	}
+
+	metrics.DaemonUnexpectedExitCount.Inc()
+	log.G(ctx).WithField("unit", metadata.Unit).Warn("daemon exited while in use, its containers must be recreated")
+	return nil
 }
 
 // listDaemonUnitStates returns the active state of each daemon unit in the
