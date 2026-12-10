@@ -227,10 +227,11 @@ impl FuseService {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
+    use std::os::unix::net::{UnixDatagram, UnixStream};
 
     use super::*;
     use crate::fuse::upgrade::test_support::{empty_session, fuse_init_state};
+    use crate::systemd::test_support::NotifyEnvGuard;
 
     fn stub_service(origin: SessionOrigin) -> (FuseService, UnixStream) {
         let (session, kernel) = empty_session(fuser::InitFlags::empty());
@@ -280,9 +281,10 @@ mod tests {
 
     #[test]
     fn serving_observes_shutdown_without_a_signal_thread() {
+        let _guard = NotifyEnvGuard::set(None);
         let (service, _kernel) = stub_service(SessionOrigin::Adopted);
         service
-            .serve(&AtomicBool::new(true), &Notifier::new(None, None))
+            .serve(&AtomicBool::new(true), &Notifier::new(None))
             .unwrap();
     }
 
@@ -297,7 +299,8 @@ mod tests {
             receiver
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let notifier = Notifier::new(Some(SocketAddr::from_pathname(&path).unwrap()), None);
+            let _guard = NotifyEnvGuard::set(Some(path.as_os_str()));
+            let notifier = Notifier::new(None);
             let (service, _kernel) = stub_service(SessionOrigin::Adopted);
             if released {
                 let lifecycle = service.handle.lifecycle();
@@ -309,7 +312,7 @@ mod tests {
                 .unwrap();
             let mut buffer = [0; 64];
             let len = receiver.recv(&mut buffer).unwrap();
-            assert_eq!(&buffer[..len], b"STOPPING=1");
+            assert_eq!(String::from_utf8_lossy(&buffer[..len]).trim(), "STOPPING=1");
         }
     }
 }

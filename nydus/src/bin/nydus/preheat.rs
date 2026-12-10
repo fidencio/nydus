@@ -156,6 +156,7 @@ impl PreheatCommand {
         let preheat = Preheat::new(
             &reader,
             config.prefetch.concurrent_blob_count,
+            config.prefetch.concurrent_request_count,
             config.prefetch.request_timeout,
             &self.state_file,
         )?;

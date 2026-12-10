@@ -142,6 +142,7 @@ impl NydusCore {
             .with_context(|| format!("failed to stat bootstrap: {}", bootstrap.display()))?
             .len();
         let prefetch_concurrent_blob_count = config.prefetch.concurrent_blob_count;
+        let prefetch_concurrent_request_count = config.prefetch.concurrent_request_count;
         let prefetch_scope = config.prefetch.scope;
         let prefetch_timeout = config.prefetch.request_timeout;
         let cache_options = CacheOptions::from(&config.storage);
@@ -199,8 +200,9 @@ impl NydusCore {
         if prefetch_scope != PrefetchScope::None {
             let prefetcher = BlobPrefetcher::new(
                 reader.blob_caches(),
-                reader.prefetch_plan(),
+                reader.prefetch_blob_indexes(),
                 prefetch_concurrent_blob_count,
+                prefetch_concurrent_request_count,
                 prefetch_scope,
                 prefetch_timeout,
             );

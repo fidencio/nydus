@@ -48,6 +48,7 @@ nydusd:
       fetch_size: 4194304
     prefetch:
       concurrent_blob_count: 4
+      concurrent_request_count: 6
       request_timeout: 2h
       retry_interval: 3h
       scope: ondemand

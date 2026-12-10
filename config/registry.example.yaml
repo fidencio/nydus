@@ -169,8 +169,11 @@ storage:
   # fetch_size: 2097152
 
 prefetch:
-  # Number of concurrently prefetched blobs.
-  concurrent_blob_count: 10
+  # Number of concurrently prefetched blobs. Default: 4.
+  concurrent_blob_count: 4
+  # Number of concurrent backend read requests per blob during prefetch.
+  # Default: 4.
+  concurrent_request_count: 4
   # Timeout of prefetching one whole blob, e.g. `1h`, greater than zero,
   # while `http.request_timeout` bounds each backend request within it.
   # Default: 1h.

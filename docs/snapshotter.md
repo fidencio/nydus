@@ -768,7 +768,9 @@ nydusd:
       fetch_size: 2097152
     prefetch:
       # Blobs prefetched at once.
-      concurrent_blob_count: 10
+      concurrent_blob_count: 4
+      # Concurrent backend read requests per blob during prefetch.
+      concurrent_request_count: 4
       # Prefetching one whole blob.
       request_timeout: 1h
       # A failed prefetch read is sent once more after this long to twice it.

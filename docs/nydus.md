@@ -1232,7 +1232,8 @@ backend:
 storage:
   dir: /var/lib/nydus/cache
 prefetch:
-  concurrent_blob_count: 10
+  concurrent_blob_count: 4
+  concurrent_request_count: 4
   scope: auto
 ```
 
@@ -1284,8 +1285,10 @@ Fields:
 	is independent of the image's `--chunk-size`: the same image serves every
 	fetch size. See [Bootstrap plus blob-dir mount](#bootstrap-plus-blob-dir-mount)
 	for the trade-off.
-- `prefetch.concurrent_blob_count` (default `10`) caps how many blobs are
+- `prefetch.concurrent_blob_count` (default `4`) caps how many blobs are
 	prefetched concurrently.
+- `prefetch.concurrent_request_count` (default `4`) caps how many concurrent
+	backend read requests each blob issues during prefetch.
 - `prefetch.request_timeout` (default `1h`, greater than `0s`) bounds how
 	long prefetching one whole blob may take, while `http.request_timeout`
 	bounds each backend request within it. A blob that exceeds it is aborted
@@ -2771,12 +2774,11 @@ Per-blob prefetch streams chunk groups into the cache:
 	LZ4), validates the group's length and CRC32C, writes the decoded bytes
 	to the cache file at the chunks' padded blocks, and marks the group ready
 	in the group map.
-- A priority blob's batches are fetched by up to
-	`prefetch.concurrent_blob_count` workers (default 10), handed out in blob
-	order; the first batches are single groups (a "ramp") so the head of an
-	ondemand blob — the workload's first reads — lands within one round trip
-	while the rest streams in full batches. Blobs pulled by the phase-2 pool
-	use one worker each.
+- Each blob's batches are fetched by up to
+	`prefetch.concurrent_request_count` workers (default `4`), handed out in
+	blob order; the first batches are single groups (a "ramp") so the head of
+	an ondemand blob — the workload's first reads — lands within one round trip
+	while the rest streams in full batches.
 - Prefetch uses its own decode buffer and takes no group locks. The group map
 	bits are updated atomically and `set_ready` is idempotent, so racing with a
 	FUSE read at worst decodes the same group twice into identical bytes at the
@@ -2804,7 +2806,9 @@ way a classic nydusd mount would. The resolution is logged.
         filled in their caches are trimmed off their batches.
 2. Only when `prefetch.scope` is `all`, the remaining blob devices are then
         prefetched concurrently by a worker pool sized to
-        `min(prefetch.concurrent_blob_count, remaining)` (default `10`). Under
+        `min(prefetch.concurrent_blob_count, remaining)` (default `4`), each
+        blob issuing up to `prefetch.concurrent_request_count` concurrent
+        backend requests (default `4`). Under
         `ondemand` and `auto` a pool of the same size instead opens every blob's
         cache (fetches and validates the blob metas, creates the sparse files)
         without pulling data, priority blobs first and running alongside phase 1

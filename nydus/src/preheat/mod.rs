@@ -63,21 +63,24 @@ pub struct Preheat {
 impl Preheat {
     /// Creates a new preheat for the image opened by `reader`.
     ///
-    /// Downloads up to `concurrent_blob_count` blobs concurrently, each within
-    /// `request_timeout`, and persists progress to `state_file_path`.
+    /// Downloads up to `concurrent_blob_count` blobs concurrently, issuing up
+    /// to `concurrent_request_count` concurrent backend read requests per blob,
+    /// each within `request_timeout`, and persists progress to
+    /// `state_file_path`.
     pub fn new(
         reader: &ErofsReader,
         concurrent_blob_count: usize,
+        concurrent_request_count: usize,
         request_timeout: Duration,
         state_file_path: &Path,
     ) -> Result<Self> {
         let blob_caches = reader.blob_caches();
-        let plan = reader.prefetch_plan();
-        let blob_indexes = plan.priority.iter().chain(&plan.rest).copied().collect();
+        let blob_indexes = reader.prefetch_blob_indexes();
         let blob_prefetcher = BlobPrefetcher::new(
             blob_caches.clone(),
-            plan,
+            blob_indexes.clone(),
             concurrent_blob_count,
+            concurrent_request_count,
             PrefetchScope::All,
             request_timeout,
         );
@@ -384,7 +387,6 @@ mod tests {
     use super::*;
     use nydus_format::blob::BlobMetadataCompressor;
     use nydus_storage::cache::CacheOptions;
-    use nydus_storage::prefetch::PrefetchPlan;
     use nydus_test_utils::fault::{Fault, FaultBackend, FaultRule};
     use nydus_test_utils::metadata::from_chunk_groups;
     use std::io;
@@ -422,10 +424,8 @@ mod tests {
         let blob_indexes = vec![1, 2];
         let blob_prefetcher = BlobPrefetcher::new(
             blob_caches.clone(),
-            PrefetchPlan {
-                priority: Vec::new(),
-                rest: blob_indexes.clone(),
-            },
+            blob_indexes.clone(),
+            1,
             1,
             PrefetchScope::All,
             Duration::from_secs(5),
@@ -526,16 +526,16 @@ mod tests {
     fn run_stops_at_the_first_blob_that_fails() {
         let test_cases: Vec<(FaultRule, fn(&Progress, &FaultBackend))> = vec![
             (
-                FaultRule::read(Fault::Error(io::ErrorKind::Other)).on_blob(BLOB_IDS[1]),
+                FaultRule::read(Fault::Error(io::ErrorKind::Other)).on_blob(BLOB_IDS[0]),
                 |progress, backend| {
                     assert!(progress
                         .description
-                        .starts_with(&format!("blob sha256:{}: ", hex::encode(BLOB_IDS[1]))));
+                        .starts_with(&format!("blob sha256:{}: ", hex::encode(BLOB_IDS[0]))));
                     assert_eq!(progress.content_length(), CONTENT_LENGTH);
                     assert!(backend
                         .reads()
                         .iter()
-                        .all(|read| read.blob_id == BLOB_IDS[1]));
+                        .all(|read| read.blob_id == BLOB_IDS[0]));
                 },
             ),
             (

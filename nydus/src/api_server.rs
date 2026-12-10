@@ -45,6 +45,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The wait after a failed accept before the next one.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
+/// The maximum number of concurrent API server connections.
+const MAX_CONNECTIONS: usize = 64;
+
+/// The maximum number of blocking threads on the API server runtime.
+const MAX_BLOCKING_THREADS: usize = 4;
+
 /// The route that describes the daemon: its build, its process and the
 /// optional calls it serves.
 const DAEMON_PATH: &str = "/api/v1/daemon";
@@ -232,6 +238,7 @@ impl ApiServer {
     ) -> Result<Self> {
         listener.set_nonblocking(true)?;
         let runtime = Builder::new_current_thread()
+            .max_blocking_threads(MAX_BLOCKING_THREADS)
             .enable_all()
             .build()
             .context("failed to build apiserver runtime")?;
@@ -315,10 +322,18 @@ async fn serve(
         admission: Arc::new(Semaphore::new(1)),
         shutdown,
     };
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         if *stopped.borrow() {
             break;
         }
+        let permit = tokio::select! {
+            _ = stopped.changed() => break,
+            permit = connections.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
         tokio::select! {
             _ = stopped.changed() => break,
             accepted = listener.accept() => match accepted {
@@ -333,6 +348,7 @@ async fn serve(
                     };
                     let state = state.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let handler =
                             service_fn(move |req| handle_request(req, state.clone(), authorized));
                         if let Err(err) = http1::Builder::new()
@@ -348,6 +364,7 @@ async fn serve(
                     });
                 }
                 Err(err) => {
+                    drop(permit);
                     // Back off before accepting again, a failure such as EMFILE lasts.
                     error!("apiserver accept error: {err}");
                     tokio::select! {
@@ -504,10 +521,19 @@ async fn handle_request(
     let (body, content_type) = match (req.method(), req.uri().path()) {
         (&Method::GET, "/healthy") => return Ok(response(StatusCode::OK, Vec::new())),
         (&Method::GET, "/metrics") => {
-            let mut body = Vec::new();
-            if let Err(err) = TextEncoder::new().encode(&metrics.registry().gather(), &mut body) {
-                error!("failed to encode metrics: {err}");
-            }
+            let body = tokio::task::spawn_blocking(move || {
+                let mut body = Vec::new();
+                if let Err(err) = TextEncoder::new().encode(&metrics.registry().gather(), &mut body)
+                {
+                    error!("failed to encode metrics: {err}");
+                }
+                body
+            })
+            .await
+            .unwrap_or_else(|err| {
+                error!("metrics gather task failed: {err}");
+                Vec::new()
+            });
             (body, "text/plain; version=0.0.4")
         }
         (&Method::GET, "/trace") => (ondemand.encode_json().into_bytes(), "application/json"),

@@ -24,10 +24,17 @@ impl Mimalloc {
         (c"MIMALLOC_ARENA_RESERVE", c"64MiB"),
     ];
 
-    /// The subcommands that run a mount service, see
+    /// The subcommands that run inside the daemon cgroup slice, see
     /// [`crate::Command::is_daemon`].
-    const DAEMON_COMMANDS: [&'static [u8]; 6] =
-        [b"fuse", b"ublk", b"uffd", b"fanotify", b"nbd", b"fileio"];
+    const DAEMON_COMMANDS: [&'static [u8]; 7] = [
+        b"fuse",
+        b"ublk",
+        b"uffd",
+        b"fanotify",
+        b"nbd",
+        b"fileio",
+        b"preheat",
+    ];
 
     /// Returns whether the NUL-separated command line `cmdline` runs a mount
     /// service, its subcommand being its first argument that is not a flag.
@@ -92,9 +99,7 @@ mod tests {
 
     #[test]
     fn is_daemon_tells_the_mount_services_from_the_one_shot_tools() {
-        let one_shot_commands = [
-            "build", "repack", "export", "check", "merge", "optimize", "preheat",
-        ];
+        let one_shot_commands = ["build", "repack", "export", "check", "merge", "optimize"];
         for command in Args::command().get_subcommands() {
             let name = command.get_name();
             let cmdline = format!("nydus\0{name}\0--help\0");

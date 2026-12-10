@@ -403,24 +403,27 @@ func (s *snapshotter) Mounts(ctx context.Context, key string) ([]mount.Mount, er
 // Commit commits an active snapshot (e.g. Unpacking Nydus Bootstrap Layer or
 // Unpacking OCI Layer) under name.
 func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snapshots.Opt) error {
+	var id string
+	if err := s.metaStore.WithTransaction(ctx, false, func(ctx context.Context) (err error) {
+		id, _, _, err = storage.GetInfo(ctx, key)
+		return err
+	}); err != nil {
+		return err
+	}
+
+	usage, err := fs.DiskUsage(ctx, s.snapshotFSDir(id))
+	if err != nil {
+		return err
+	}
+
+	if !isUnpackKey(key) {
+		opts = append(opts, func(info *snapshots.Info) error {
+			labels(info.Labels).dropRemote()
+			return nil
+		})
+	}
+
 	return s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
-		id, _, _, err := storage.GetInfo(ctx, key)
-		if err != nil {
-			return err
-		}
-
-		usage, err := fs.DiskUsage(ctx, s.snapshotFSDir(id))
-		if err != nil {
-			return err
-		}
-
-		if !isUnpackKey(key) {
-			opts = append(opts, func(info *snapshots.Info) error {
-				labels(info.Labels).dropRemote()
-				return nil
-			})
-		}
-
 		if _, err := storage.CommitActive(ctx, key, name, snapshots.Usage(usage), opts...); err != nil {
 			return fmt.Errorf("commit snapshot %s: %w", key, err)
 		}

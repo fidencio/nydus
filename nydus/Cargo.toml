@@ -16,7 +16,7 @@ required-features = ["cli"]
 [features]
 default = ["registry"]
 # FUSE mount support (ErofsFs over fuser).
-fuse = ["continuity", "dep:fuser", "dep:signal-hook"]
+fuse = ["continuity", "dep:fuser", "dep:sd-notify", "dep:signal-hook"]
 continuity = ["api-server", "dep:httparse", "dep:uuid"]
 api-server = [
   "dep:http-body-util",
@@ -90,6 +90,7 @@ nydus-telemetry = { version = "3.0.0-rc.1", path = "../nydus-telemetry", feature
   "logging",
 ] }
 prometheus = { workspace = true, optional = true }
+sd-notify = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sendfd = { version = "0.4", optional = true }

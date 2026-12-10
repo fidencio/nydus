@@ -181,7 +181,8 @@ pub enum Command {
 
 /// Implement the execute for Command.
 impl Command {
-    /// True for the long-running mount services, as opposed to one-shot tools.
+    /// True for mount services and preheat, which run inside the daemon cgroup
+    /// slice and stream blobs over HTTP, as opposed to offline CLI tools.
     fn is_daemon(&self) -> bool {
         !matches!(
             self,
@@ -191,7 +192,6 @@ impl Command {
                 | Self::Check(_)
                 | Self::Merge(_)
                 | Self::Optimize(_)
-                | Self::Preheat(_)
         )
     }
 

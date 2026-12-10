@@ -80,7 +80,14 @@ fn default_registry_http_max_retries() -> u32 {
 /// Returns the default number of concurrently prefetched blobs.
 #[inline]
 pub fn default_prefetch_concurrent_blob_count() -> usize {
-    10
+    4
+}
+
+/// Returns the default number of concurrent backend read requests per blob
+/// during prefetch.
+#[inline]
+pub fn default_prefetch_concurrent_request_count() -> usize {
+    4
 }
 
 /// Returns the default timeout of prefetching one blob. Generous, because a
@@ -612,6 +619,12 @@ pub struct PrefetchConfig {
     #[validate(range(min = 1))]
     pub concurrent_blob_count: usize,
 
+    /// The number of concurrent backend read requests per blob during
+    /// prefetch.
+    #[serde(default = "default_prefetch_concurrent_request_count")]
+    #[validate(range(min = 1))]
+    pub concurrent_request_count: usize,
+
     /// The timeout of prefetching one whole blob, e.g. `1h`, greater than
     /// zero, while `http.request_timeout` bounds each chunk group request
     /// within it.
@@ -682,6 +695,7 @@ impl Default for PrefetchConfig {
     fn default() -> Self {
         Self {
             concurrent_blob_count: default_prefetch_concurrent_blob_count(),
+            concurrent_request_count: default_prefetch_concurrent_request_count(),
             request_timeout: default_prefetch_request_timeout(),
             retry_interval: default_prefetch_retry_interval(),
             scope: PrefetchScope::default(),
@@ -863,6 +877,7 @@ mod tests {
         assert!(config.storage.skip_verify_checksums);
 
         assert_eq!(config.prefetch.concurrent_blob_count, 4);
+        assert_eq!(config.prefetch.concurrent_request_count, 6);
         assert_eq!(config.prefetch.request_timeout, Duration::from_secs(120));
         assert_eq!(config.prefetch.scope, PrefetchScope::All);
 
@@ -1122,12 +1137,14 @@ backend:
     fn deserialize_prefetch_correctly() {
         let yaml = r#"
 concurrent_blob_count: 8
+concurrent_request_count: 6
 request_timeout: 2m
 scope: all
 "#;
 
         let prefetch: PrefetchConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(prefetch.concurrent_blob_count, 8);
+        assert_eq!(prefetch.concurrent_request_count, 6);
         assert_eq!(prefetch.request_timeout, Duration::from_secs(120));
         assert_eq!(prefetch.scope, PrefetchScope::All);
     }
@@ -1138,6 +1155,10 @@ scope: all
         assert_eq!(
             prefetch.concurrent_blob_count,
             default_prefetch_concurrent_blob_count()
+        );
+        assert_eq!(
+            prefetch.concurrent_request_count,
+            default_prefetch_concurrent_request_count()
         );
         assert_eq!(prefetch.request_timeout, default_prefetch_request_timeout());
         assert_eq!(prefetch.scope, PrefetchScope::Auto);
@@ -1200,6 +1221,10 @@ scope: all
             prefetch.concurrent_blob_count,
             default_prefetch_concurrent_blob_count()
         );
+        assert_eq!(
+            prefetch.concurrent_request_count,
+            default_prefetch_concurrent_request_count()
+        );
     }
 
     #[test]
@@ -1247,6 +1272,10 @@ storage:
         assert_eq!(
             config.prefetch.concurrent_blob_count,
             default_prefetch_concurrent_blob_count()
+        );
+        assert_eq!(
+            config.prefetch.concurrent_request_count,
+            default_prefetch_concurrent_request_count()
         );
         assert_eq!(config.prefetch.scope, PrefetchScope::Auto);
     }
@@ -1314,13 +1343,27 @@ storage:
                         concurrent_blob_count: 0,
                         ..Default::default()
                     },
-                    ..config
+                    ..config.clone()
                 }),
                 |result| {
                     let err = result.unwrap_err().to_string();
                     assert!(
                         err.starts_with("prefetch.concurrent_blob_count: Validation error: range")
                     );
+                },
+            ),
+            (
+                Box::new(Config {
+                    prefetch: PrefetchConfig {
+                        concurrent_request_count: 0,
+                        ..Default::default()
+                    },
+                    ..config
+                }),
+                |result| {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err
+                        .starts_with("prefetch.concurrent_request_count: Validation error: range"));
                 },
             ),
         ];

@@ -54,6 +54,10 @@ type NydusPrefetchConfig struct {
 	// ConcurrentBlobCount is the number of blobs prefetched at once.
 	ConcurrentBlobCount int `yaml:"concurrent_blob_count"`
 
+	// ConcurrentRequestCount is the number of concurrent backend read requests
+	// per blob during prefetch.
+	ConcurrentRequestCount int `yaml:"concurrent_request_count"`
+
 	// RequestTimeout is the timeout of prefetching one whole blob.
 	RequestTimeout time.Duration `yaml:"request_timeout"`
 
@@ -262,6 +266,10 @@ func (c *NydusConfig) Validate() error {
 
 	if c.Prefetch.ConcurrentBlobCount < 1 {
 		return errors.New("nydusd.config.prefetch.concurrent_blob_count must be at least 1")
+	}
+
+	if c.Prefetch.ConcurrentRequestCount < 1 {
+		return errors.New("nydusd.config.prefetch.concurrent_request_count must be at least 1")
 	}
 
 	if c.Prefetch.RequestTimeout <= 0 {

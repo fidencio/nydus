@@ -56,10 +56,11 @@ func TestNydusConfig_Save(t *testing.T) {
 						FetchSize:           4 << 20,
 					},
 					Prefetch: NydusPrefetchConfig{
-						ConcurrentBlobCount: 4,
-						RequestTimeout:      2 * time.Hour,
-						RetryInterval:       3 * time.Hour,
-						Scope:               "auto",
+						ConcurrentBlobCount:    4,
+						ConcurrentRequestCount: 6,
+						RequestTimeout:         2 * time.Hour,
+						RetryInterval:          3 * time.Hour,
+						Scope:                  "auto",
 					},
 				}
 
@@ -115,10 +116,11 @@ func TestNydusConfig_Save(t *testing.T) {
 						"fetch_size":            4 << 20,
 					},
 					"prefetch": map[string]any{
-						"concurrent_blob_count": 4,
-						"request_timeout":       "2h0m0s",
-						"retry_interval":        "3h0m0s",
-						"scope":                 "none",
+						"concurrent_blob_count":    4,
+						"concurrent_request_count": 6,
+						"request_timeout":          "2h0m0s",
+						"retry_interval":           "3h0m0s",
+						"scope":                    "none",
 					},
 				}, written)
 			},

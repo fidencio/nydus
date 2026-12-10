@@ -120,7 +120,11 @@ const (
 
 	// DefaultNydusdPrefetchConcurrentBlobCount is nydus's default number of
 	// blobs prefetched at once.
-	DefaultNydusdPrefetchConcurrentBlobCount = 10
+	DefaultNydusdPrefetchConcurrentBlobCount = 4
+
+	// DefaultNydusdPrefetchConcurrentRequestCount is nydus's default number of
+	// concurrent backend read requests per blob during prefetch.
+	DefaultNydusdPrefetchConcurrentRequestCount = 4
 
 	// DefaultNydusdPrefetchRequestTimeout is nydus's default timeout of
 	// prefetching one whole blob.

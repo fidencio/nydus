@@ -81,7 +81,7 @@ func TestConfig_Load(t *testing.T) {
 				assert.Equal("/run/nydus-other", cfg.Nydusd.Config.RuntimeDir)
 				assert.Equal(NydusStorageConfig{Dir: "/data/nydus-cache", SkipVerifyChecksums: true, FetchSize: 4 << 20}, cfg.Nydusd.Config.Storage)
 				assert.Equal("/data/nydus-cache", cfg.CacheDir())
-				assert.Equal(NydusPrefetchConfig{ConcurrentBlobCount: 4, RequestTimeout: 2 * time.Hour, RetryInterval: 3 * time.Hour, Scope: "ondemand"}, cfg.Nydusd.Config.Prefetch)
+				assert.Equal(NydusPrefetchConfig{ConcurrentBlobCount: 4, ConcurrentRequestCount: 6, RequestTimeout: 2 * time.Hour, RetryInterval: 3 * time.Hour, Scope: "ondemand"}, cfg.Nydusd.Config.Prefetch)
 				assert.Equal("debug", cfg.Nydusd.Log.Level)
 				assert.Equal(time.Minute, cfg.Nydusd.WatchdogTimeout)
 				assert.Equal("http://dragonfly-scheduler.dragonfly-system.svc:8002", cfg.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint)
@@ -140,7 +140,8 @@ nydusd:
     storage:
       fetch_size: 4194304
     prefetch:
-      concurrent_blob_count: 4
+      concurrent_blob_count: 6
+      concurrent_request_count: 8
 `,
 			expect: func(t *testing.T, running, cfg *Config, changed, restartOnly bool, err error) {
 				assert := assert.New(t)
@@ -151,7 +152,8 @@ nydusd:
 				assert.Equal("http://scheduler:8002", cfg.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint)
 				assert.Equal(5, cfg.Nydusd.Config.Backend.Config.Fallback.RateLimit)
 				assert.Equal(uint64(4<<20), cfg.Nydusd.Config.Storage.FetchSize)
-				assert.Equal(4, cfg.Nydusd.Config.Prefetch.ConcurrentBlobCount)
+				assert.Equal(6, cfg.Nydusd.Config.Prefetch.ConcurrentBlobCount)
+				assert.Equal(8, cfg.Nydusd.Config.Prefetch.ConcurrentRequestCount)
 				assert.Equal(running.Path(), cfg.Path())
 				assert.Equal(DefaultCgroupMemoryMax, running.Cgroup.MemoryMax)
 			},
@@ -479,6 +481,14 @@ func TestConfig_Validate(t *testing.T) {
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "nydusd.config.prefetch.concurrent_blob_count must be at least 1")
+			},
+		},
+		{
+			name:   "prefetch request count below one",
+			mutate: func(cfg *Config) { cfg.Nydusd.Config.Prefetch.ConcurrentRequestCount = 0 },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "nydusd.config.prefetch.concurrent_request_count must be at least 1")
 			},
 		},
 		{
