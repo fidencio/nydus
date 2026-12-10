@@ -143,9 +143,11 @@ func (mr *MockFileSystemMockRecorder) ReloadConfig(ctx, cfg any) *gomock.Call {
 }
 
 // Run mocks base method.
-func (m *MockFileSystem) Run(ctx context.Context) {
+func (m *MockFileSystem) Run(ctx context.Context) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Run", ctx)
+	ret := m.ctrl.Call(m, "Run", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // Run indicates an expected call of Run.

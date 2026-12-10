@@ -8,6 +8,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	fsmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/mocks"
 	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 )
@@ -177,6 +179,22 @@ func TestServer_Serve(t *testing.T) {
 				reopened, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
 				assert.NoError(err)
 				assert.NoError(reopened.Close())
+			},
+		},
+		{
+			name: "stop when the file system cannot run",
+			expect: func(t *testing.T, cfg *config.Config, s *Server) {
+				assert := assert.New(t)
+				ctl := gomock.NewController(t)
+				fileSystem := fsmocks.NewMockFileSystem(ctl)
+				fileSystem.EXPECT().Run(gomock.Any()).Return(errors.New("foo")).Times(1)
+				fileSystem.EXPECT().ListRunningBlobs(gomock.Any()).Return(nil, nil).AnyTimes()
+				fileSystem.EXPECT().Close().Times(1)
+				s.fileSystem = fileSystem
+
+				assert.EqualError(s.Serve(t.Context()), "foo")
+				_, err := os.Stat(cfg.GRPC.Addr)
+				assert.ErrorIs(err, os.ErrNotExist)
 			},
 		},
 		{

@@ -320,7 +320,7 @@ func TestKeychain_Run(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				k.Run(ctx, func() { changes.Add(1) })
+				assert.NoError(t, k.Run(ctx, func() { changes.Add(1) }))
 			}()
 			t.Cleanup(func() {
 				cancel()

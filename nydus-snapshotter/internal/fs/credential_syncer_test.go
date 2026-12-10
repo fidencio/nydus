@@ -484,7 +484,7 @@ func TestFileSystem_Run(t *testing.T) {
 		name       string
 		kubeSecret bool
 		mock       func(k *keychainmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder, pushed chan<- string)
-		expect     func(t *testing.T, pushed <-chan string)
+		expect     func(t *testing.T, pushed <-chan string, cancel context.CancelFunc, done <-chan error)
 	}{
 		{
 			name:       "push the credentials the keychain reports changed",
@@ -516,12 +516,14 @@ func TestFileSystem_Run(t *testing.T) {
 					}).Times(1),
 				)
 			},
-			expect: func(t *testing.T, pushed <-chan string) {
+			expect: func(t *testing.T, pushed <-chan string, cancel context.CancelFunc, done <-chan error) {
 				assert := assert.New(t)
 				if !assert.Eventually(func() bool { return len(pushed) == 2 }, 5*time.Second, 10*time.Millisecond) {
 					return
 				}
 
+				cancel()
+				assert.NoError(<-done)
 				assert.Equal(mockCredential, <-pushed)
 				assert.Equal(mockRotatedCredential, <-pushed)
 			},
@@ -535,15 +537,33 @@ func TestFileSystem_Run(t *testing.T) {
 					<-ctx.Done()
 				}).Times(1)
 			},
-			expect: func(t *testing.T, pushed <-chan string) {
+			expect: func(t *testing.T, pushed <-chan string, cancel context.CancelFunc, done <-chan error) {
+				assert := assert.New(t)
 				<-keychainStarted
+				cancel()
+				assert.NoError(<-done)
+				assert.Empty(pushed)
+			},
+		},
+		{
+			name:       "stop when the keychain cannot watch",
+			kubeSecret: true,
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder, pushed chan<- string) {
+				k.Run(gomock.Any(), gomock.Any()).Return(errors.New("foo")).Times(1)
+			},
+			expect: func(t *testing.T, pushed <-chan string, cancel context.CancelFunc, done <-chan error) {
+				assert := assert.New(t)
+				assert.EqualError(<-done, "foo")
 			},
 		},
 		{
 			name: "leave the keychain alone without kube secret",
 			mock: func(k *keychainmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder, pushed chan<- string) {
 			},
-			expect: func(t *testing.T, pushed <-chan string) {},
+			expect: func(t *testing.T, pushed <-chan string, cancel context.CancelFunc, done <-chan error) {
+				assert := assert.New(t)
+				assert.NoError(<-done)
+			},
 		},
 	}
 
@@ -586,15 +606,11 @@ func TestFileSystem_Run(t *testing.T) {
 			record := *mockRecord
 			assert.NoError(t, f.store.PutDaemon(&record))
 			ctx, cancel := context.WithCancel(t.Context())
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				f.Run(ctx)
-			}()
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- f.Run(ctx) }()
 
-			tc.expect(t, pushed)
-			cancel()
-			<-done
+			tc.expect(t, pushed, cancel, done)
 			ctl.Finish()
 		})
 	}

@@ -57,9 +57,11 @@ func (mr *MockKeychainMockRecorder) Resolve(ctx, ref any) *gomock.Call {
 }
 
 // Run mocks base method.
-func (m *MockKeychain) Run(ctx context.Context, onCredentialChange func()) {
+func (m *MockKeychain) Run(ctx context.Context, onCredentialChange func()) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Run", ctx, onCredentialChange)
+	ret := m.ctrl.Call(m, "Run", ctx, onCredentialChange)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // Run indicates an expected call of Run.
