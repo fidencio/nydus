@@ -23,6 +23,10 @@ const (
 
 	// dbusNoSuchUnit is the D-Bus error of an unknown unit.
 	dbusNoSuchUnit dbusError = "org.freedesktop.systemd1.NoSuchUnit"
+
+	// dbusUnknownProperty is the D-Bus error of a property the daemon does not
+	// expose, such as Unit.SliceOf on systemd < 249.
+	dbusUnknownProperty dbusError = "org.freedesktop.DBus.Error.UnknownProperty"
 )
 
 // dbusError is the name of a D-Bus error.

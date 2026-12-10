@@ -288,10 +288,53 @@ func (s *systemd) ListUnits(ctx context.Context, slice, pattern string) (map[str
 		return nil, fmt.Errorf("list units %s: %w", pattern, err)
 	}
 
+	if len(statuses) == 0 {
+		return map[string]ActiveState{}, nil
+	}
+
+	var members []string
+	if err := s.unitProperty(ctx, slice, unitInterface, "SliceOf", &members); err != nil {
+		if dbusNoSuchUnit.is(err) {
+			return map[string]ActiveState{}, nil
+		}
+
+		if dbusUnknownProperty.is(err) {
+			return s.filterUnitsBySlice(ctx, slice, statuses)
+		}
+
+		return nil, fmt.Errorf("get slice %s units: %w", slice, err)
+	}
+
+	if len(members) == 0 {
+		return map[string]ActiveState{}, nil
+	}
+
+	inSlice := make(map[string]struct{}, len(members))
+	for _, member := range members {
+		inSlice[member] = struct{}{}
+	}
+
+	units := make(map[string]ActiveState, min(len(statuses), len(members)))
+	for _, status := range statuses {
+		if _, ok := inSlice[status.Name]; ok {
+			units[status.Name] = ActiveState(status.ActiveState)
+		}
+	}
+
+	return units, nil
+}
+
+// filterUnitsBySlice filters statuses by querying each unit's Slice property.
+// Used as a fallback on systemd < 249, which lacks Unit.SliceOf.
+func (s *systemd) filterUnitsBySlice(ctx context.Context, slice string, statuses []systemddbus.UnitStatus) (map[string]ActiveState, error) {
 	units := make(map[string]ActiveState, len(statuses))
 	for _, status := range statuses {
 		var unitSlice string
 		if err := s.unitProperty(ctx, status.Name, serviceInterface, "Slice", &unitSlice); err != nil {
+			if dbusNoSuchUnit.is(err) {
+				continue
+			}
+
 			return nil, fmt.Errorf("get unit %s slice: %w", status.Name, err)
 		}
 

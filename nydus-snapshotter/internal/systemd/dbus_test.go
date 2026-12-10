@@ -142,7 +142,9 @@ func TestSystemd_unitProperty(t *testing.T) {
 			expect: func(t *testing.T, s *systemd) {
 				assert := assert.New(t)
 				var state string
-				assert.Error(s.unitProperty(t.Context(), mockUnknownUnit, unitInterface, "Unknown", &state))
+				err := s.unitProperty(t.Context(), mockUnknownUnit, unitInterface, "Unknown", &state)
+				assert.Error(err)
+				assert.True(dbusUnknownProperty.is(err))
 			},
 		},
 	}

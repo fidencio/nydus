@@ -580,6 +580,16 @@ func TestSystemd_ListUnits(t *testing.T) {
 			},
 		},
 		{
+			name:    "leave units of another loaded slice out",
+			slice:   func(*Unit) string { return "system.slice" },
+			pattern: "nydus-test-*.service",
+			expect: func(t *testing.T, unit *Unit, units map[string]ActiveState, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Empty(units)
+			},
+		},
+		{
 			name:    "leave units the pattern does not match out",
 			slice:   func(unit *Unit) string { return unit.Slice },
 			pattern: "nydus-other-*.service",
