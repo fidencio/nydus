@@ -51,7 +51,7 @@ func (i *Installer) nydusBinaryVersion(ctx context.Context) (string, error) {
 //
 //	[1] readlink <nydusd.binary> (skip if already pointing at <version>)
 //
-//	[2] atomically swap symlink
+//	[2] atomically swap the link
 //	    symlink  <nydusd.binary>.tmp ─▶ /opt/nydus-snapshotter/versions/<version>/nydus
 //	    rename   <nydusd.binary>.tmp ─▶ <nydusd.binary>
 //

@@ -16,6 +16,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+var (
+	mockRegistryAddr       = "https://registry.example.com"
+	mockRegistryRepository = "team/app"
+)
+
 func TestNydusConfig_Save(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -65,8 +70,8 @@ func TestNydusConfig_Save(t *testing.T) {
 				}
 
 				nydusConfig := NewNydusConfig(cfg)
-				nydusConfig.Backend.Config.Addr = "https://registry.example.com"
-				nydusConfig.Backend.Config.Repository = "team/app"
+				nydusConfig.Backend.Config.Addr = mockRegistryAddr
+				nydusConfig.Backend.Config.Repository = mockRegistryRepository
 				nydusConfig.Backend.Config.Auth = "dXNlcjpwYXNz"
 				nydusConfig.Backend.Config.HTTP.TLS = &NydusTLSConfig{
 					SkipVerify: true,
@@ -83,8 +88,8 @@ func TestNydusConfig_Save(t *testing.T) {
 					"backend": map[string]any{
 						"type": "registry",
 						"config": map[string]any{
-							"addr":       "https://registry.example.com",
-							"repository": "team/app",
+							"addr":       mockRegistryAddr,
+							"repository": mockRegistryRepository,
 							"auth":       "dXNlcjpwYXNz",
 							"http": map[string]any{
 								"request_timeout":      "2m0s",
@@ -130,8 +135,8 @@ func TestNydusConfig_Save(t *testing.T) {
 			prepare: func(t *testing.T, dir string) *NydusConfig {
 				cfg := New()
 				nydusConfig := NewNydusConfig(cfg)
-				nydusConfig.Backend.Config.Addr = "https://registry.example.com"
-				nydusConfig.Backend.Config.Repository = "team/app"
+				nydusConfig.Backend.Config.Addr = mockRegistryAddr
+				nydusConfig.Backend.Config.Repository = mockRegistryRepository
 				return nydusConfig
 			},
 			expect: func(t *testing.T, dir string, written map[string]any, err error) {
@@ -150,8 +155,8 @@ func TestNydusConfig_Save(t *testing.T) {
 			prepare: func(t *testing.T, dir string) *NydusConfig {
 				cfg := New()
 				nydusConfig := NewNydusConfig(cfg)
-				nydusConfig.Backend.Config.Addr = "https://registry.example.com"
-				nydusConfig.Backend.Config.Repository = "team/app"
+				nydusConfig.Backend.Config.Addr = mockRegistryAddr
+				nydusConfig.Backend.Config.Repository = mockRegistryRepository
 				nydusConfig.Backend.Config.RegistryToken = "token"
 				return nydusConfig
 			},
@@ -173,8 +178,8 @@ func TestNydusConfig_Save(t *testing.T) {
 					RequestReadTimeout: 5 * time.Second,
 				}
 				nydusConfig := NewNydusConfig(cfg)
-				nydusConfig.Backend.Config.Addr = "https://registry.example.com"
-				nydusConfig.Backend.Config.Repository = "team/app"
+				nydusConfig.Backend.Config.Addr = mockRegistryAddr
+				nydusConfig.Backend.Config.Repository = mockRegistryRepository
 				return nydusConfig
 			},
 			expect: func(t *testing.T, dir string, written map[string]any, err error) {

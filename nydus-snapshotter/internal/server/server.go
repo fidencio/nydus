@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// Package server runs the snapshotter: the gRPC services containerd calls,
+// the metrics server and the background loops behind them.
 package server
 
 import (
